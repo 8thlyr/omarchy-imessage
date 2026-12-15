@@ -1,0 +1,20 @@
+{
+  "schemaVersion": 1,
+  "id": "8thlyr.imessage",
+  "name": "iMessage",
+  "version": "1.0.0",
+  "author": "8thlyr",
+  "license": "MIT",
+  "description": "Recent iMessage conversations, quick replies, new chats, and image uploads via BlueBubbles",
+  "kinds": ["bar-widget"],
+  "entryPoints": {
+    "barWidget": "IMessage.qml"
+  },
+  "barWidget": {
+    "displayName": "iMessage",
+    "description": "Recent iMessage conversations with quick replies, new chats, and image uploads",
+    "category": "Communication",
+    "defaultSection": "right",
+    "allowMultiple": false
+  }
+}

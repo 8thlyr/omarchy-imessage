@@ -1,0 +1,233 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import vm from "node:vm";
+
+const repoRoot = path.resolve(import.meta.dirname, "..");
+
+function loadIMessageJs() {
+  const src = fs.readFileSync(path.join(repoRoot, "IMessage.js"), "utf8")
+    .replace(/^\.pragma\s+library\s*\n/, "");
+  const sandbox = { Date, Math, Number, String, Array, Object, Error, JSON, encodeURI };
+  vm.createContext(sandbox);
+  vm.runInContext(src, sandbox);
+  return sandbox;
+}
+
+const M = loadIMessageJs();
+
+test("neutralize escapes markup-shaped input and strips NUL", () => {
+  const hostile = '<img src="https://example.invalid/tracker"> & <b>hi</b>\u0000';
+  const safe = M.neutralize(hostile);
+  assert.equal(safe, "&lt;img src=\"https://example.invalid/tracker\"&gt; &amp; &lt;b&gt;hi&lt;/b&gt;");
+  assert.equal(M.neutralize(null), "");
+  assert.equal(M.neutralize(undefined), "");
+});
+
+test("parseChats bounds list, clamps fields, and rejects oversized responses", () => {
+  const big = "x".repeat(M.MAX_RESPONSE + 10);
+  assert.throws(() => M.parseChats(big), /oversized/);
+
+  const raw = JSON.stringify({
+    ok: true,
+    unreadCount: 2,
+    chats: [
+      {
+        guid: "iMessage;-;+16305550142",
+        title: "A".repeat(200),
+        subtitle: "(630) 555-0142",
+        handle: "+16305550142",
+        isGroup: false,
+        participantCount: 1,
+        lastText: "hello",
+        lastDateMs: 1797300000000,
+        lastFromMe: false,
+        unread: true
+      }
+    ]
+  });
+  const parsed = M.parseChats(raw);
+  assert.equal(parsed.ok, true);
+  assert.equal(parsed.unreadCount, 2);
+  assert.equal(parsed.chats.length, 1);
+  assert.equal(parsed.chats[0].title.length, M.MAX_TITLE);
+  assert.equal(parsed.chats[0].unread, true);
+});
+
+test("parseMessages keeps attachments and reactions bounded", () => {
+  const raw = JSON.stringify({
+    ok: true,
+    chatGuid: "iMessage;-;+16305550142",
+    messages: [
+      {
+        guid: "m1",
+        text: "Check this out",
+        isFromMe: true,
+        dateMs: 1797300000000,
+        senderName: "",
+        attachments: [
+          { guid: "a1", name: "pic.png", mimeType: "image/png", totalBytes: 1024, isImage: true, thumbPath: "/tmp/t.png" }
+        ],
+        reactions: ["Loved", "Laughed 2"]
+      }
+    ]
+  });
+  const parsed = M.parseMessages(raw);
+  assert.equal(parsed.ok, true);
+  assert.equal(parsed.messages.length, 1);
+  assert.equal(parsed.messages[0].attachments.length, 1);
+  assert.equal(parsed.messages[0].reactions[0], "Loved");
+});
+
+test("initials, formatBytes, and fileUrl handle edge cases", () => {
+  assert.equal(M.initials("Jane Doe", false), "JD");
+  assert.equal(M.initials("(630) 555-0142", false), "42");
+  assert.equal(M.initials("locks", true), "");
+  assert.equal(M.formatBytes(512), "512 B");
+  assert.equal(M.formatBytes(2048), "2.0 KB");
+  assert.equal(M.formatBytes(2 * 1024 * 1024), "2.0 MB");
+  assert.equal(M.fileUrl("/tmp/a b#1.png"), "file:///tmp/a%20b%231.png");
+});
+
+test("mergePendingMessages shows optimistic sends immediately and deduplicates once server catches up", () => {
+  const now = 1797300010000;
+  const pending = [{
+    localId: "pending-1",
+    chatGuid: "iMessage;+;chat999",
+    text: "Heading over now",
+    filePath: "",
+    fileName: "",
+    fileSize: 0,
+    isImage: false,
+    sentAtMs: now - 1000,
+    dateMs: now - 1000,
+    confirmed: false,
+    serverGuids: []
+  }];
+
+  // Before BlueBubbles chat.db indexes the group send: optimistic bubble stays visible
+  const before = M.mergePendingMessages([], pending, "iMessage;+;chat999", now);
+  assert.equal(before.messages.length, 1);
+  assert.equal(before.messages[0].text, "Heading over now");
+  assert.equal(before.messages[0].pending, true);
+  assert.equal(before.pending.length, 1);
+
+  // Confirmed with server guid, still lagging in chat.db: stays visible without "pending" dim
+  pending[0].confirmed = true;
+  pending[0].serverGuids = ["real-guid-1"];
+  const confirmed = M.mergePendingMessages([], pending, "iMessage;+;chat999", now + 2000);
+  assert.equal(confirmed.messages.length, 1);
+  assert.equal(confirmed.messages[0].pending, false);
+
+  // Once server returns the message: deduplicated cleanly
+  const after = M.mergePendingMessages(
+    [{ guid: "real-guid-1", text: "Heading over now", isFromMe: true, dateMs: now, senderName: "", attachments: [], reactions: [] }],
+    pending,
+    "iMessage;+;chat999",
+    now + 3000
+  );
+  assert.equal(after.messages.length, 1);
+  assert.equal(after.messages[0].guid, "real-guid-1");
+  assert.equal(after.pending.length, 0);
+});
+
+test("collectMissingThumbGuids prioritizes newest images and skips cached/failed/non-images", () => {
+  const msgs = [
+    {
+      guid: "m1",
+      attachments: [
+        { guid: "a-old", isImage: true, thumbPath: "" },
+        { guid: "a-pdf", isImage: false, thumbPath: "" }
+      ]
+    },
+    {
+      guid: "m2",
+      attachments: [
+        { guid: "a-cached", isImage: true, thumbPath: "/tmp/c.png" },
+        { guid: "a-known", isImage: true, thumbPath: "" },
+        { guid: "a-failed", isImage: true, thumbPath: "" },
+        { guid: "a-new", isImage: true, thumbPath: "" }
+      ]
+    }
+  ];
+  const out = Array.from(M.collectMissingThumbGuids(msgs, { "a-known": "/tmp/k.png" }, { "a-failed": true }, 10));
+  assert.deepEqual(out, ["a-new", "a-old"]);
+});
+
+test("extractLinks only accepts http/https, trims punctuation, and detects link-only messages", () => {
+  assert.equal(M.isSafeHttpUrl("https://x.com/test?a=1"), true);
+  assert.equal(M.isSafeHttpUrl("file:///etc/passwd"), false);
+  assert.equal(M.isSafeHttpUrl("javascript:alert(1)"), false);
+
+  const single = Array.from(M.extractLinks("https://x.com/thegambler1999/status/123?s=42"));
+  assert.equal(single.length, 1);
+  assert.equal(single[0].url, "https://x.com/thegambler1999/status/123?s=42");
+  assert.equal(M.isSingleLinkMessage("https://x.com/thegambler1999/status/123?s=42", single), true);
+
+  const mixed = Array.from(M.extractLinks("Check (https://example.com/path_(1).) and http://foo.bar/a, plus file:///tmp/x"));
+  assert.equal(mixed.length, 2);
+  assert.equal(mixed[0].url, "https://example.com/path_(1)");
+  assert.equal(mixed[1].url, "http://foo.bar/a");
+  assert.equal(M.isSingleLinkMessage("Check (https://example.com/path_(1).)", mixed), false);
+});
+
+test("parseContacts and filterSuggestions match names, phone digits, and multi-recipient tokens", () => {
+  const contacts = Array.from(M.parseContacts(JSON.stringify({
+    ok: true,
+    contacts: [
+      { handle: "+16305550142", name: "Alex", displayHandle: "(630) 555-0142" },
+      { handle: "+18475550199", name: "Sam", displayHandle: "(847) 555-0199" }
+    ]
+  })));
+  assert.equal(contacts.length, 2);
+  const chats = [
+    { guid: "iMessage;-;+16305550142", title: "Alex", subtitle: "(630) 555-0142", handle: "+16305550142" }
+  ];
+  const byDigits = Array.from(M.filterSuggestions("5550199", chats, contacts, 4));
+  assert.equal(byDigits.length, 1);
+  assert.equal(byDigits[0].handle, "+18475550199");
+
+  // Comma-separated second recipient filters only on the trailing token
+  const multi = Array.from(M.filterSuggestions("+16305550142, sam", chats, contacts, 4));
+  assert.equal(multi.length, 1);
+  assert.equal(multi[0].title, "Sam");
+});
+
+test("IMessage.qml safety audit: PlainText on every Text, neutralized tooltips, no shell commands", () => {
+  const qml = fs.readFileSync(path.join(repoRoot, "IMessage.qml"), "utf8");
+
+  // Every Text { ... } block must declare textFormat: Text.PlainText
+  const textBlocks = [...qml.matchAll(/\bText\s*\{/g)];
+  assert.ok(textBlocks.length >= 10, "Expected multiple Text elements in IMessage.qml");
+  for (const match of textBlocks) {
+    const start = match.index;
+    let depth = 0;
+    let end = start;
+    for (let i = start; i < qml.length; i++) {
+      if (qml[i] === "{") depth++;
+      else if (qml[i] === "}") {
+        depth--;
+        if (depth === 0) {
+          end = i;
+          break;
+        }
+      }
+    }
+    const block = qml.slice(start, end + 1);
+    assert.match(block, /textFormat:\s*Text\.PlainText/, `Missing Text.PlainText in:\n${block.slice(0, 200)}`);
+  }
+
+  // Every tooltipText binding must go through M.neutralize or panel.barTooltip (which neutralizes)
+  const tooltips = [...qml.matchAll(/tooltipText:\s*([^\n]+)/g)];
+  assert.ok(tooltips.length >= 5, "Expected tooltips on action buttons");
+  for (const [, expr] of tooltips) {
+    assert.ok(
+      expr.includes("M.neutralize(") || expr.includes("panel.barTooltip"),
+      `Un-neutralized tooltipText: ${expr}`
+    );
+  }
+
+  // Never invoke a shell from QML
+  assert.doesNotMatch(qml, /\["(bash|sh)"/);
+});

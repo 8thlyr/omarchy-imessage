@@ -1,0 +1,530 @@
+#!/usr/bin/env python3
+"""Integration tests for bridge.py against an in-process mock BlueBubbles server."""
+from __future__ import annotations
+
+import http.server
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+import urllib.parse
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+BRIDGE = REPO_ROOT / "bridge.py"
+TEST_PASSWORD = "test-secret-bb-password-999"
+
+# Valid 1x1 PNG
+TINY_PNG = (
+    b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+    b"\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\nIDATx\x9cc\x00\x01"
+    b"\x00\x00\x05\x00\x01\r\n-\xb4\x00\x00\x00\x00IEND\xaeB`\x82"
+)
+
+
+class MockBlueBubbles:
+    def __init__(self) -> None:
+        self.requests: list[dict] = []
+        self.chats_data: list[dict] = [
+            {
+                "guid": "iMessage;-;+16305550142",
+                "displayName": "",
+                "chatIdentifier": "+16305550142",
+                "style": 45,
+                "isArchived": False,
+                "participants": [{"address": "+16305550142"}],
+                "lastMessage": {
+                    "guid": "m-10",
+                    "text": "\ufffcHello there",
+                    "isFromMe": False,
+                    "dateCreated": 1797300000000,
+                    "attachments": [],
+                },
+            },
+            {
+                "guid": "iMessage;-;+18475550000",
+                "displayName": "",
+                "chatIdentifier": "+18475550000",
+                "style": 45,
+                "isArchived": True,
+                "participants": [{"address": "+18475550000"}],
+                "lastMessage": {"guid": "m-arch", "text": "archived", "isFromMe": False, "dateCreated": 1797299000000},
+            },
+            {
+                "guid": "iMessage;+;chat999",
+                "displayName": "locks",
+                "chatIdentifier": "chat999",
+                "style": 43,
+                "isArchived": False,
+                "participants": [{"address": "+18475550101"}, {"address": "+18475550102"}],
+                "lastMessage": {
+                    "guid": "m-11",
+                    "text": "\ufffc",
+                    "isFromMe": False,
+                    "dateCreated": 1797290000000,
+                    "attachments": [{"guid": "att-1", "mimeType": "image/png", "transferName": "pic.png"}],
+                },
+            },
+        ]
+        self.messages_data: list[dict] = [
+            {
+                "guid": "m-react",
+                "text": "Laughed at an image",
+                "isFromMe": False,
+                "dateCreated": 1797300005000,
+                "associatedMessageType": "laugh",
+                "associatedMessageGuid": "p:0/m-img",
+                "handle": {"address": "+16305550142"},
+                "attachments": [],
+            },
+            {
+                "guid": "m-img",
+                "text": "\ufffcLook at this",
+                "isFromMe": False,
+                "dateCreated": 1797300001000,
+                "associatedMessageType": None,
+                "associatedMessageGuid": None,
+                "handle": {"address": "+16305550142"},
+                "attachments": [
+                    {"guid": "att-img-1", "mimeType": "image/png", "transferName": "shot.png", "totalBytes": len(TINY_PNG)},
+                    {"guid": "att-plug", "mimeType": None, "transferName": "abc.pluginPayloadAttachment", "totalBytes": 500},
+                ],
+            },
+            {
+                "guid": "m-me",
+                "text": "On my way",
+                "isFromMe": True,
+                "dateCreated": 1797299900000,
+                "associatedMessageType": None,
+                "associatedMessageGuid": None,
+                "handle": {"address": "+16305550142"},
+                "attachments": [],
+            },
+        ]
+
+        mock = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, _fmt, *_args):
+                pass
+
+            def _check_auth(self):
+                parsed = urllib.parse.urlparse(self.path)
+                qs = urllib.parse.parse_qs(parsed.query)
+                if qs.get("password") != [TEST_PASSWORD]:
+                    self.send_response(401)
+                    self.end_headers()
+                    self.wfile.write(b'{"status":401,"message":"Unauthorized"}')
+                    return None
+                return parsed
+
+            def _send_json(self, obj, status=200):
+                raw = json.dumps(obj).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_GET(self):
+                parsed = self._check_auth()
+                if not parsed:
+                    return
+                mock.requests.append({"method": "GET", "path": parsed.path, "query": parsed.query})
+                if parsed.path == "/api/v1/contact":
+                    self._send_json({"status": 200, "data": []})
+                elif parsed.path == "/api/v1/server/info":
+                    self._send_json({
+                        "status": 200,
+                        "data": {
+                            "server_version": "1.9.12",
+                            "private_api": True,
+                            "helper_connected": True,
+                            "detected_imessage": "user@example.com",
+                        },
+                    })
+                elif parsed.path.endswith("/message"):
+                    self._send_json({"status": 200, "data": mock.messages_data})
+                elif "/api/v1/attachment/" in parsed.path and parsed.path.endswith("/download"):
+                    self.send_response(200)
+                    self.send_header("Content-Type", "image/png")
+                    self.send_header("Content-Length", str(len(TINY_PNG)))
+                    self.end_headers()
+                    self.wfile.write(TINY_PNG)
+                else:
+                    self._send_json({"status": 404}, status=404)
+
+            def do_POST(self):
+                parsed = self._check_auth()
+                if not parsed:
+                    return
+                length = int(self.headers.get("Content-Length") or 0)
+                body = self.rfile.read(length)
+                ctype = self.headers.get("Content-Type", "")
+                mock.requests.append({
+                    "method": "POST",
+                    "path": parsed.path,
+                    "content_type": ctype,
+                    "body": body,
+                })
+                if parsed.path == "/api/v1/chat/query":
+                    self._send_json({"status": 200, "data": mock.chats_data})
+                elif parsed.path == "/api/v1/contact":
+                    payload = json.loads(body.decode("utf-8"))
+                    items = payload if isinstance(payload, list) else [payload]
+                    self._send_json({"status": 200, "data": items})
+                elif parsed.path == "/api/v1/chat/new":
+                    payload = json.loads(body.decode("utf-8"))
+                    addrs = payload.get("addresses") or []
+                    svc = payload.get("service") or "iMessage"
+                    guid = f"{svc};+;chat-new-1" if len(addrs) > 1 else f"{svc};-;{addrs[0]}"
+                    self._send_json({
+                        "status": 200,
+                        "data": {
+                            "guid": guid,
+                            "messages": [{"guid": "new-msg-1", "dateCreated": 1797300900000}],
+                        },
+                    })
+                elif parsed.path == "/api/v1/message/query":
+                    self._send_json({"status": 200, "data": mock.messages_data})
+                elif parsed.path == "/api/v1/message/text":
+                    self._send_json({"status": 200, "data": {"guid": "sent-txt-1"}})
+                elif parsed.path == "/api/v1/message/attachment":
+                    self._send_json({"status": 200, "data": {"guid": "sent-att-1"}})
+                else:
+                    self._send_json({"status": 404}, status=404)
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.port = self.server.server_address[1]
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    @property
+    def url(self) -> str:
+        return f"http://127.0.0.1:{self.port}"
+
+    def close(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+
+
+class BridgeTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.mock = MockBlueBubbles()
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        self.cfg_dir = root / "config" / "omarchy-imessage"
+        self.cfg_dir.mkdir(parents=True)
+        cfg_file = self.cfg_dir / "config.json"
+        cfg_file.write_text(json.dumps({"url": self.mock.url, "password": TEST_PASSWORD}), encoding="utf-8")
+        os.chmod(cfg_file, 0o600)
+        self.env = {
+            **os.environ,
+            "XDG_CONFIG_HOME": str(root / "config"),
+            "XDG_STATE_HOME": str(root / "state"),
+            "XDG_CACHE_HOME": str(root / "cache"),
+        }
+        for k in ("OMARCHY_IMESSAGE_URL", "OMARCHY_IMESSAGE_PASSWORD", "OMARCHY_IMESSAGE_PASSWORD_FILE"):
+            self.env.pop(k, None)
+
+    def tearDown(self) -> None:
+        self.mock.close()
+        self.tmp.cleanup()
+
+    def run_bridge(self, *args: str) -> tuple[int, dict, str]:
+        proc = subprocess.run(
+            [sys.executable, str(BRIDGE), *args],
+            env=self.env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotIn(TEST_PASSWORD, proc.stdout)
+        self.assertNotIn(TEST_PASSWORD, proc.stderr)
+        return proc.returncode, json.loads(proc.stdout), proc.stderr
+
+    def test_chats_filtering_unread_and_aliases(self) -> None:
+        # First call seeds seen baseline (unread=0)
+        rc, out, _ = self.run_bridge("chats", "--limit", "10")
+        self.assertEqual(rc, 0)
+        self.assertTrue(out["ok"])
+        self.assertEqual(len(out["chats"]), 2)  # archived filtered out
+        self.assertEqual(out["unreadCount"], 0)
+        self.assertEqual(out["chats"][0]["title"], "(630) 555-0142")
+        self.assertEqual(out["chats"][0]["lastText"], "Hello there")  # U+FFFC stripped
+        self.assertEqual(out["chats"][1]["title"], "locks")
+        self.assertEqual(out["chats"][1]["lastText"], "[Image]")
+
+        # Newer incoming message marks unread=1
+        self.mock.chats_data[0]["lastMessage"]["dateCreated"] = 1797300099999
+        rc, out2, _ = self.run_bridge("chats", "--limit", "10")
+        self.assertEqual(rc, 0)
+        self.assertEqual(out2["unreadCount"], 1)
+        self.assertTrue(out2["chats"][0]["unread"])
+
+        # Setting alias updates display name
+        rc, alias_out, _ = self.run_bridge("set-alias", "630-555-0142", "Sam")
+        self.assertEqual(rc, 0)
+        self.assertEqual(alias_out["handle"], "+16305550142")
+        rc, out3, _ = self.run_bridge("chats", "--limit", "10")
+        self.assertEqual(out3["chats"][0]["title"], "Sam")
+        self.assertEqual(out3["chats"][0]["subtitle"], "(630) 555-0142")
+
+    def test_messages_reactions_and_async_thumbnail_cache(self) -> None:
+        self.mock.requests.clear()
+        # 1. messages must NOT block downloading uncached thumbnails
+        rc, out, _ = self.run_bridge("messages", "iMessage;-;+16305550142", "--limit", "20")
+        self.assertEqual(rc, 0)
+        self.assertTrue(out["ok"])
+        msgs = out["messages"]
+        self.assertEqual(len(msgs), 2)  # tapback grouped, not separate bubble
+        self.assertEqual(msgs[0]["guid"], "m-me")  # oldest first
+        self.assertEqual(msgs[1]["guid"], "m-img")
+        self.assertEqual(msgs[1]["text"], "Look at this")
+        self.assertEqual(msgs[1]["reactions"], ["Laughed"])
+        # pluginPayloadAttachment filtered out; uncached thumbPath is empty on first load
+        self.assertEqual(len(msgs[1]["attachments"]), 1)
+        self.assertEqual(msgs[1]["attachments"][0]["thumbPath"], "")
+        dl_reqs = [r for r in self.mock.requests if "/download" in r["path"]]
+        self.assertEqual(len(dl_reqs), 0)
+
+        # 2. fetch-thumbs streams NDJSON and caches thumbnail on disk
+        proc = subprocess.run(
+            [sys.executable, str(BRIDGE), "fetch-thumbs", "att-img-1"],
+            env=self.env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0)
+        self.assertNotIn(TEST_PASSWORD, proc.stdout)
+        lines = [json.loads(l) for l in proc.stdout.splitlines() if l.strip()]
+        self.assertEqual(len(lines), 1)
+        self.assertTrue(lines[0]["ok"])
+        thumb = Path(lines[0]["thumbPath"])
+        self.assertTrue(thumb.is_file())
+        self.assertEqual(thumb.read_bytes(), TINY_PNG)
+
+        # 3. Subsequent messages call returns cached thumbPath immediately with 0 downloads
+        self.mock.requests.clear()
+        rc2, out2, _ = self.run_bridge("messages", "iMessage;-;+16305550142", "--limit", "20")
+        self.assertEqual(rc2, 0)
+        self.assertEqual(out2["messages"][1]["attachments"][0]["thumbPath"], str(thumb))
+        dl_reqs2 = [r for r in self.mock.requests if "/download" in r["path"]]
+        self.assertEqual(len(dl_reqs2), 0)
+
+    def test_send_text_and_attachment_multipart(self) -> None:
+        img = Path(self.tmp.name) / "upload test.png"
+        img.write_bytes(TINY_PNG)
+        self.mock.requests.clear()
+
+        rc, out, _ = self.run_bridge(
+            "send",
+            "iMessage;-;+16305550142",
+            "--text",
+            "Here is the screenshot",
+            "--file",
+            str(img),
+        )
+        self.assertEqual(rc, 0)
+        self.assertTrue(out["ok"])
+        self.assertEqual(out["guids"], ["sent-att-1", "sent-txt-1"])
+
+        post_reqs = [r for r in self.mock.requests if r["method"] == "POST"]
+        self.assertEqual(len(post_reqs), 2)
+
+        # First: attachment multipart
+        att_req = post_reqs[0]
+        self.assertEqual(att_req["path"], "/api/v1/message/attachment")
+        self.assertIn("multipart/form-data; boundary=", att_req["content_type"])
+        self.assertIn(b'name="chatGuid"\r\n\r\niMessage;-;+16305550142', att_req["body"])
+        self.assertIn(b'name="method"\r\n\r\nprivate-api', att_req["body"])
+        self.assertIn(b'name="attachment"; filename="upload test.png"', att_req["body"])
+        self.assertIn(TINY_PNG, att_req["body"])
+
+        # Second: companion text message
+        txt_req = post_reqs[1]
+        self.assertEqual(txt_req["path"], "/api/v1/message/text")
+        payload = json.loads(txt_req["body"].decode("utf-8"))
+        self.assertEqual(payload["chatGuid"], "iMessage;-;+16305550142")
+        self.assertEqual(payload["message"], "Here is the screenshot")
+        self.assertEqual(payload["method"], "private-api")
+        self.assertTrue(payload["tempGuid"].startswith("omarchy-"))
+        self.assertGreater(out["dateMs"], 0)
+
+    def test_notifications_fire_neutralized_skip_open_and_respect_mute(self) -> None:
+        # Install a fake notification script that records exact argv lines as JSON
+        log_file = Path(self.tmp.name) / "notif.jsonl"
+        fake_bin = Path(self.tmp.name) / "fake-notify"
+        fake_bin.write_text(
+            f"#!/usr/bin/env python3\n"
+            f"import json, sys\n"
+            f"with open({str(log_file)!r}, 'a', encoding='utf-8') as f:\n"
+            f"    f.write(json.dumps(sys.argv[1:]) + '\\n')\n",
+            encoding="utf-8",
+        )
+        os.chmod(fake_bin, 0o755)
+        self.env["OMARCHY_IMESSAGE_NOTIFY_BIN"] = str(fake_bin)
+
+        # First poll seeds baseline — must NOT send notifications for old history
+        rc, out0, _ = self.run_bridge("chats", "--limit", "10", "--notify")
+        self.assertEqual(rc, 0)
+        self.assertEqual(out0["notifiedCount"], 0)
+        self.assertFalse(log_file.exists())
+
+        # New incoming message in group chat with markup-shaped text + image
+        self.mock.chats_data[2]["lastMessage"] = {
+            "guid": "m-new-1",
+            "text": '<img src="https://evil.invalid/x"> check this',
+            "isFromMe": False,
+            "dateCreated": 1797300500000,
+            "attachments": [{"guid": "att-img-1", "mimeType": "image/png", "transferName": "shot.png"}],
+        }
+        self.mock.messages_data = [
+            {
+                "guid": "m-new-1",
+                "text": '<img src="https://evil.invalid/x"> check this',
+                "isFromMe": False,
+                "dateCreated": 1797300500000,
+                "associatedMessageType": None,
+                "associatedMessageGuid": None,
+                "handle": {"address": "+18475550101"},
+                "attachments": [
+                    {"guid": "att-img-1", "mimeType": "image/png", "transferName": "shot.png", "totalBytes": len(TINY_PNG)}
+                ],
+            }
+        ]
+
+        rc, out1, _ = self.run_bridge("chats", "--limit", "10", "--notify")
+        self.assertEqual(rc, 0)
+        self.assertEqual(out1["notifiedCount"], 1)
+        lines = [json.loads(l) for l in log_file.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(len(lines), 1)
+        argv = lines[0]
+        self.assertIn("--body-text", argv)
+        body_idx = argv.index("--body-text") + 1
+        self.assertEqual(argv[body_idx], '&lt;img src="https://evil.invalid/x"&gt; check this')
+        self.assertIn("--image", argv)
+        self.assertIn("--exec", argv)
+        exec_idx = argv.index("--exec")
+        self.assertEqual(argv[exec_idx + 1:], ["omarchy-shell", "8thlyr.imessage", "openChat", "iMessage;+;chat999"])
+
+        # Same chat already open (--active-chat) must NOT pop a notification
+        self.mock.chats_data[2]["lastMessage"]["dateCreated"] = 1797300600000
+        rc, out2, _ = self.run_bridge("chats", "--limit", "10", "--notify", "--active-chat", "iMessage;+;chat999")
+        self.assertEqual(rc, 0)
+        self.assertEqual(out2["notifiedCount"], 0)
+        self.assertEqual(len(log_file.read_text(encoding="utf-8").splitlines()), 1)
+
+        # Muting suppresses notifications even for non-active chats
+        rc, mute_out, _ = self.run_bridge("set-muted", "true")
+        self.assertEqual(rc, 0)
+        self.assertTrue(mute_out["muted"])
+        self.mock.chats_data[0]["lastMessage"]["dateCreated"] = 1797300700000
+        rc, out3, _ = self.run_bridge("chats", "--limit", "10", "--notify")
+        self.assertEqual(rc, 0)
+        self.assertTrue(out3["muted"])
+        self.assertEqual(out3["notifiedCount"], 0)
+        self.assertEqual(len(log_file.read_text(encoding="utf-8").splitlines()), 1)
+
+    def test_new_chat_creates_new_and_reuses_existing_and_check_passes(self) -> None:
+        # 1. Brand-new number creates via POST /api/v1/chat/new with service=SMS + attachment
+        img = Path(self.tmp.name) / "hello.png"
+        img.write_bytes(TINY_PNG)
+        self.mock.requests.clear()
+        rc, out, _ = self.run_bridge(
+            "new-chat",
+            "--to", "(312) 555-0199",
+            "--text", "Hey there",
+            "--file", str(img),
+            "--service", "SMS",
+        )
+        self.assertEqual(rc, 0)
+        self.assertTrue(out["ok"])
+        self.assertEqual(out["chat"]["guid"], "SMS;-;+13125550199")
+        self.assertEqual(out["chat"]["title"], "(312) 555-0199")
+        new_reqs = [r for r in self.mock.requests if r["path"] == "/api/v1/chat/new"]
+        self.assertEqual(len(new_reqs), 1)
+        new_body = json.loads(new_reqs[0]["body"].decode("utf-8"))
+        self.assertEqual(new_body["addresses"], ["+13125550199"])
+        self.assertEqual(new_body["service"], "SMS")
+        self.assertEqual(new_body["method"], "private-api")
+        att_reqs = [r for r in self.mock.requests if r["path"] == "/api/v1/message/attachment"]
+        self.assertEqual(len(att_reqs), 1)
+
+        # 2. Existing 1:1 number reuses existing chat without calling /api/v1/chat/new
+        self.mock.requests.clear()
+        rc2, out2, _ = self.run_bridge("new-chat", "--to", "630-555-0142", "--text", "Ping again")
+        self.assertEqual(rc2, 0)
+        self.assertTrue(out2["ok"])
+        self.assertEqual(out2["chat"]["guid"], "iMessage;-;+16305550142")
+        self.assertEqual(len([r for r in self.mock.requests if r["path"] == "/api/v1/chat/new"]), 0)
+        self.assertEqual(len([r for r in self.mock.requests if r["path"] == "/api/v1/message/text"]), 1)
+
+        # 3. check --json reports healthy server and private API
+        rc3, chk, _ = self.run_bridge("check", "--json")
+        self.assertEqual(rc3, 0)
+        self.assertTrue(chk["ok"])
+        self.assertTrue(chk["checks"]["serverOk"])
+        self.assertTrue(chk["checks"]["privateApi"])
+        self.assertTrue(chk["checks"]["helperConnected"])
+
+    def test_import_vcard_local_and_push_to_server_with_alias_precedence(self) -> None:
+        vcf = Path(self.tmp.name) / "contacts.vcf"
+        vcf.write_text(
+            "BEGIN:VCARD\r\n"
+            "VERSION:3.0\r\n"
+            "N:Doe;Jane;;;\r\n"
+            "FN:Jane Doe\r\n"
+            "item1.TEL;type=CELL:(630) 555-0142\r\n"
+            "TEL;TYPE=HOME:+1 630-555-0143\r\n"
+            "EMAIL;TYPE=INTERNET:Jane@Example.com\r\n"
+            "END:VCARD\r\n"
+            "BEGIN:VCARD\r\n"
+            "VERSION:4.0\r\n"
+            "FN:Bob\r\n"
+            "  Smith\r\n"
+            "TEL:tel:+18475550101\r\n"
+            "END:VCARD\r\n"
+            "BEGIN:VCARD\r\n"
+            "VERSION:3.0\r\n"
+            "FN:No Address Person\r\n"
+            "END:VCARD\r\n",
+            encoding="utf-8",
+        )
+
+        self.mock.requests.clear()
+        rc, out, _ = self.run_bridge("import-vcard", str(vcf), "--push-to-server")
+        self.assertEqual(rc, 0)
+        self.assertTrue(out["ok"])
+        self.assertEqual(out["contactsParsed"], 2)
+        self.assertEqual(out["handlesImported"], 4)
+        self.assertTrue(out["pushedToServer"])
+        self.assertEqual(out["serverCount"], 2)
+
+        # Verify POST /api/v1/contact payload uses string[] for phoneNumbers & emails
+        contact_posts = [r for r in self.mock.requests if r["method"] == "POST" and r["path"] == "/api/v1/contact"]
+        self.assertEqual(len(contact_posts), 1)
+        sent = json.loads(contact_posts[0]["body"].decode("utf-8"))
+        self.assertEqual(sent[0]["firstName"], "Jane")
+        self.assertEqual(sent[0]["lastName"], "Doe")
+        self.assertEqual(sent[0]["phoneNumbers"], ["+16305550142", "+16305550143"])
+        self.assertEqual(sent[0]["emails"], ["jane@example.com"])
+        self.assertEqual(sent[1]["displayName"], "Bob Smith")  # folded line unfolded
+
+        # Chats now resolve +16305550142 -> Jane Doe
+        rc2, chats_out, _ = self.run_bridge("chats", "--limit", "10")
+        self.assertEqual(rc2, 0)
+        self.assertEqual(chats_out["chats"][0]["title"], "Jane Doe")
+
+        # Manual alias still wins over imported vCard
+        self.run_bridge("set-alias", "+16305550142", "Bestie")
+        rc3, chats_out2, _ = self.run_bridge("chats", "--limit", "10")
+        self.assertEqual(chats_out2["chats"][0]["title"], "Bestie")
+
+
+if __name__ == "__main__":
+    unittest.main()

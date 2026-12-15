@@ -1,0 +1,1680 @@
+#!/usr/bin/env python3
+"""BlueBubbles bridge CLI for the 8thlyr.imessage Omarchy shell plugin.
+
+Reads credentials strictly from local config (~/.config/omarchy-imessage/config.json,
+mode 0600, or OMARCHY_IMESSAGE_* env vars) so passwords never enter QML, process
+argv, or Qt Image URLs. All subcommands emit bounded JSON to stdout.
+"""
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import hashlib
+import json
+import mimetypes
+import os
+import quopri
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from pathlib import Path
+from typing import Any
+
+PLUGIN_ID = "8thlyr.imessage"
+DEFAULT_BB_URL = "http://127.0.0.1:1234"
+
+CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config")) / "omarchy-imessage"
+STATE_DIR = Path(os.environ.get("XDG_STATE_HOME") or (Path.home() / ".local/state")) / "omarchy-imessage"
+CACHE_DIR = Path(os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache")) / "omarchy-imessage"
+
+CONFIG_FILE = CONFIG_DIR / "config.json"
+ALIASES_FILE = CONFIG_DIR / "aliases.json"
+IMPORTED_CONTACTS_FILE = CONFIG_DIR / "imported-contacts.json"
+SEEN_FILE = STATE_DIR / "seen.json"
+NOTIFIED_FILE = STATE_DIR / "notified.json"
+PREFS_FILE = STATE_DIR / "prefs.json"
+CONTACTS_CACHE_FILE = CACHE_DIR / "contacts.json"
+ATTACHMENTS_DIR = CACHE_DIR / "attachments"
+CLIPBOARD_DIR = CACHE_DIR / "clipboard"
+
+CONTACTS_TTL_SEC = 3600
+MAX_RESPONSE_BYTES = 2 * 1024 * 1024
+MAX_THUMB_BYTES = 10 * 1024 * 1024
+MAX_UPLOAD_BYTES = 25 * 1024 * 1024
+MAX_VCARD_BYTES = 20 * 1024 * 1024
+MAX_DOWNLOAD_BYTES = 50 * 1024 * 1024
+HTTP_TIMEOUT_SEC = 15
+UPLOAD_TIMEOUT_SEC = 60
+
+IMAGE_MIMES = {
+    "image/png": ".png",
+    "image/jpeg": ".jpg",
+    "image/jpg": ".jpg",
+    "image/webp": ".webp",
+    "image/gif": ".gif",
+    "image/heic": ".heic",
+    "image/heif": ".heif",
+    "image/bmp": ".bmp",
+}
+
+TAPBACK_LABELS = {
+    "love": "Loved",
+    "like": "Liked",
+    "dislike": "Disliked",
+    "laugh": "Laughed",
+    "emphasize": "Emphasized",
+    "question": "Questioned",
+}
+
+
+def emit(payload: dict[str, Any], code: int = 0) -> None:
+    sys.stdout.write(json.dumps(payload, ensure_ascii=False))
+    sys.stdout.write("\n")
+    sys.exit(code)
+
+
+def fail(code_key: str, detail: str = "", exit_code: int = 1) -> None:
+    emit({"ok": False, "error": code_key, "detail": detail[:300]}, code=exit_code)
+
+
+def load_config() -> tuple[str, str]:
+    url = os.environ.get("OMARCHY_IMESSAGE_URL", "").strip()
+    pw = os.environ.get("OMARCHY_IMESSAGE_PASSWORD", "").strip()
+    pw_file = os.environ.get("OMARCHY_IMESSAGE_PASSWORD_FILE", "").strip()
+
+    if CONFIG_FILE.is_file():
+        try:
+            cfg = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+            if isinstance(cfg, dict):
+                url = url or str(cfg.get("url") or "").strip()
+                pw = pw or str(cfg.get("password") or "").strip()
+                pw_file = pw_file or str(cfg.get("passwordFile") or "").strip()
+        except Exception as exc:
+            fail("config", f"Failed to parse {CONFIG_FILE}: {exc}")
+
+    url = (url or DEFAULT_BB_URL).rstrip("/")
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        fail("config", "Invalid BlueBubbles URL")
+
+    if not pw and pw_file:
+        candidate = Path(pw_file).expanduser()
+        if candidate.is_file():
+            try:
+                pw = candidate.read_text(encoding="utf-8").strip()
+            except Exception as exc:
+                fail("config", f"Failed to read password file: {exc}")
+
+    if not pw:
+        fail("config", f"Missing BlueBubbles password in {CONFIG_FILE}")
+
+    return url, pw
+
+
+def _read_bounded(resp: Any, limit: int) -> bytes:
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = resp.read(65536)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > limit:
+            raise ValueError(f"Response exceeded {limit} bytes")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def bb_request(
+    base_url: str,
+    password: str,
+    method: str,
+    path: str,
+    *,
+    query: dict[str, Any] | None = None,
+    json_body: Any = None,
+    raw_body: bytes | None = None,
+    content_type: str | None = None,
+    timeout: int = HTTP_TIMEOUT_SEC,
+    max_bytes: int = MAX_RESPONSE_BYTES,
+) -> tuple[bytes, str]:
+    params: dict[str, Any] = {"password": password}
+    if query:
+        params.update(query)
+    qs = urllib.parse.urlencode(params)
+    url = f"{base_url}{path}?{qs}"
+
+    data = raw_body
+    headers: dict[str, str] = {}
+    if json_body is not None:
+        data = json.dumps(json_body).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    elif content_type:
+        headers["Content-Type"] = content_type
+
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            ctype = resp.headers.get("Content-Type", "")
+            return _read_bounded(resp, max_bytes), ctype
+    except urllib.error.HTTPError as exc:
+        body_snippet = ""
+        try:
+            body_snippet = exc.read(512).decode("utf-8", "replace")
+        except Exception:
+            pass
+        if exc.code in (401, 403):
+            fail("auth", f"HTTP {exc.code}: {body_snippet}")
+        fail("http", f"HTTP {exc.code}: {body_snippet}")
+    except urllib.error.URLError as exc:
+        reason = str(exc.reason)
+        if "timed out" in reason.lower():
+            fail("timeout", reason)
+        fail("network", reason)
+    except TimeoutError as exc:
+        fail("timeout", str(exc))
+    except ValueError as exc:
+        fail("oversized", str(exc))
+    raise AssertionError("unreachable")
+
+
+def bb_json(
+    base_url: str,
+    password: str,
+    method: str,
+    path: str,
+    **kwargs: Any,
+) -> dict[str, Any]:
+    raw, _ = bb_request(base_url, password, method, path, **kwargs)
+    try:
+        parsed = json.loads(raw.decode("utf-8"))
+    except Exception as exc:
+        fail("unreadable", f"Invalid JSON from BlueBubbles: {exc}")
+    if not isinstance(parsed, dict):
+        fail("unreadable", "Expected JSON object from BlueBubbles")
+    return parsed
+
+
+def normalize_handle(addr: str) -> str:
+    s = (addr or "").strip()
+    if not s:
+        return ""
+    if "@" in s:
+        return s.lower()
+    digits = re.sub(r"\D", "", s)
+    if len(digits) == 10:
+        return "+1" + digits
+    if len(digits) == 11 and digits.startswith("1"):
+        return "+" + digits
+    if digits:
+        return "+" + digits if s.startswith("+") else digits
+    return s.lower()
+
+
+def format_handle(addr: str) -> str:
+    s = (addr or "").strip()
+    if not s:
+        return "Unknown"
+    if "@" in s:
+        return s
+    digits = re.sub(r"\D", "", s)
+    if len(digits) == 11 and digits.startswith("1"):
+        digits = digits[1:]
+    if len(digits) == 10:
+        return f"({digits[:3]}) {digits[3:6]}-{digits[6:]}"
+    return s
+
+
+def load_json_file(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_json_atomic(path: Path, data: dict[str, Any], mode: int = 0o600) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + f".tmp.{os.getpid()}")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.chmod(tmp, mode)
+    tmp.replace(path)
+
+
+def load_contacts_map(base_url: str, password: str, allow_network: bool = True) -> dict[str, str]:
+    contacts: dict[str, str] = {}
+
+    # 1. BlueBubbles /api/v1/contact (cached on disk to keep calls snappy)
+    cached = load_json_file(CONTACTS_CACHE_FILE)
+    fetched_at = float(cached.get("fetchedAt") or 0)
+    bb_map = cached.get("map") if isinstance(cached.get("map"), dict) else None
+    need_fetch = bb_map is None or (allow_network and (time.time() - fetched_at) > CONTACTS_TTL_SEC)
+    if need_fetch and allow_network:
+        bb_map = {}
+        try:
+            res = bb_json(base_url, password, "GET", "/api/v1/contact", timeout=8)
+            for entry in res.get("data") or []:
+                if not isinstance(entry, dict):
+                    continue
+                name = (entry.get("displayName") or "").strip()
+                if not name:
+                    first = (entry.get("firstName") or "").strip()
+                    last = (entry.get("lastName") or "").strip()
+                    name = f"{first} {last}".strip()
+                if not name:
+                    continue
+                for ph in entry.get("phoneNumbers") or []:
+                    addr = ph.get("address") if isinstance(ph, dict) else str(ph)
+                    key = normalize_handle(addr or "")
+                    if key:
+                        bb_map[key] = name
+                for em in entry.get("emails") or []:
+                    addr = em.get("address") if isinstance(em, dict) else str(em)
+                    key = normalize_handle(addr or "")
+                    if key:
+                        bb_map[key] = name
+            save_json_atomic(CONTACTS_CACHE_FILE, {"fetchedAt": time.time(), "map": bb_map})
+        except SystemExit:
+            # Never fail a chat fetch just because contacts lookup failed
+            bb_map = cached.get("map") if isinstance(cached.get("map"), dict) else {}
+        except Exception:
+            bb_map = cached.get("map") if isinstance(cached.get("map"), dict) else {}
+
+    for k, v in (bb_map or {}).items():
+        if isinstance(k, str) and isinstance(v, str) and v.strip():
+            contacts[normalize_handle(k)] = v.strip()
+
+    # 2. Local vCard import (~/.config/omarchy-imessage/imported-contacts.json)
+    imported = load_json_file(IMPORTED_CONTACTS_FILE)
+    for k, v in imported.items():
+        if isinstance(k, str) and isinstance(v, str) and v.strip():
+            contacts[normalize_handle(k)] = v.strip()
+
+    # 3. Local aliases (~/.config/omarchy-imessage/aliases.json) win over everything
+    aliases = load_json_file(ALIASES_FILE)
+    for k, v in aliases.items():
+        if isinstance(k, str) and isinstance(v, str) and v.strip():
+            contacts[normalize_handle(k)] = v.strip()
+
+    return contacts
+
+
+def resolve_name(addr: str, contacts: dict[str, str]) -> str:
+    norm = normalize_handle(addr)
+    if norm and norm in contacts:
+        return contacts[norm]
+    return format_handle(addr)
+
+
+def clean_text(raw: str | None) -> str:
+    if not raw:
+        return ""
+    # Strip iMessage's U+FFFC attachment placeholder and control chars except newlines
+    s = raw.replace("\ufffc", "")
+    s = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", s)
+    return s.strip()
+
+
+def sanitize_filename(name: str, fallback: str = "attachment") -> str:
+    base = os.path.basename((name or "").strip())
+    base = re.sub(r"[^A-Za-z0-9._ -]", "_", base).strip(" .")
+    if not base:
+        return fallback
+    return base[:120]
+
+
+def is_plugin_payload(att: dict[str, Any]) -> bool:
+    tname = (att.get("transferName") or "").lower()
+    mime = (att.get("mimeType") or "").lower()
+    return tname.endswith(".pluginpayloadattachment") or (not mime and ".pluginpayload" in tname)
+
+
+def is_image_attachment(att: dict[str, Any]) -> bool:
+    if is_plugin_payload(att):
+        return False
+    mime = (att.get("mimeType") or "").lower()
+    if mime.startswith("image/"):
+        return True
+    tname = (att.get("transferName") or "").lower()
+    return any(tname.endswith(ext) for ext in (".png", ".jpg", ".jpeg", ".webp", ".gif", ".heic", ".bmp"))
+
+
+def safe_guid_hash(guid: str) -> str:
+    return hashlib.sha256(guid.encode("utf-8")).hexdigest()[:24]
+
+
+def find_cached_thumb(guid: str) -> str:
+    if not guid or not ATTACHMENTS_DIR.is_dir():
+        return ""
+    prefix = f"thumb_{safe_guid_hash(guid)}"
+    for ext in (".png", ".jpg", ".webp", ".gif", ".heic", ".heif", ".bmp", ".img"):
+        candidate = ATTACHMENTS_DIR / f"{prefix}{ext}"
+        if candidate.is_file() and candidate.stat().st_size > 0:
+            return str(candidate)
+    return ""
+
+
+def ensure_thumb(base_url: str, password: str, guid: str, mime_hint: str = "") -> str:
+    guid = str(guid or "").strip()
+    if not guid:
+        return ""
+    existing = find_cached_thumb(guid)
+    if existing:
+        return existing
+    ATTACHMENTS_DIR.mkdir(parents=True, exist_ok=True)
+    ext = IMAGE_MIMES.get(mime_hint.lower(), ".jpg")
+    dest = ATTACHMENTS_DIR / f"thumb_{safe_guid_hash(guid)}{ext}"
+    try:
+        enc_guid = urllib.parse.quote(guid, safe="")
+        raw, ctype = bb_request(
+            base_url,
+            password,
+            "GET",
+            f"/api/v1/attachment/{enc_guid}/download",
+            query={"height": 320, "quality": "good"},
+            timeout=15,
+            max_bytes=MAX_THUMB_BYTES,
+        )
+        if not raw:
+            return ""
+        # Match actual returned content-type if BlueBubbles transcoded HEIC -> PNG/JPEG
+        actual_mime = ctype.split(";", 1)[0].strip().lower()
+        if actual_mime in IMAGE_MIMES:
+            dest = ATTACHMENTS_DIR / f"thumb_{safe_guid_hash(guid)}{IMAGE_MIMES[actual_mime]}"
+        tmp = dest.with_suffix(dest.suffix + f".tmp.{os.getpid()}.{uuid.uuid4().hex[:6]}")
+        tmp.write_bytes(raw)
+        os.chmod(tmp, 0o600)
+        tmp.replace(dest)
+        return str(dest)
+    except SystemExit:
+        return ""
+    except Exception:
+        return ""
+
+
+def prune_old_cache(directory: Path, max_files: int = 200) -> None:
+    if not directory.is_dir():
+        return
+    try:
+        files = sorted(
+            (p for p in directory.iterdir() if p.is_file()),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        for old in files[max_files:]:
+            old.unlink(missing_ok=True)
+    except Exception:
+        pass
+
+
+def neutralize_markup(text: str) -> str:
+    s = (text or "").replace("\x00", "")
+    return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def safe_headline(text: str) -> str:
+    s = neutralize_markup(clean_text(text))[:100]
+    # Prevent a leading dash from ever being parsed as an option flag
+    while s.startswith("-"):
+        s = s[1:].lstrip()
+    return s or "iMessage"
+
+
+def send_desktop_notification(
+    chat_guid: str,
+    headline: str,
+    body: str,
+    image_path: str = "",
+) -> bool:
+    notif_bin = os.environ.get("OMARCHY_IMESSAGE_NOTIFY_BIN", "omarchy-notification-send")
+    safe_head = safe_headline(headline)
+    safe_body = neutralize_markup(clean_text(body))[:240] or "New message"
+    cmd = [
+        notif_bin,
+        "--app-name", "iMessage",
+        "-g", "󰍩",
+        "-u", "normal",
+        "--body-text", safe_body,
+    ]
+    if image_path and Path(image_path).is_file():
+        cmd.extend(["--image", image_path])
+    cmd.append(safe_head)
+    cmd.extend(["--exec", "omarchy-shell", PLUGIN_ID, "openChat", chat_guid])
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=5, check=False)
+        return proc.returncode == 0
+    except Exception:
+        return False
+
+
+def fetch_latest_incoming_detail(
+    base_url: str,
+    password: str,
+    chat_guid: str,
+    contacts: dict[str, str],
+) -> dict[str, Any] | None:
+    """Fetch the newest message of a chat to verify it is not a tapback and resolve sender/thumb."""
+    try:
+        res = bb_json(
+            base_url,
+            password,
+            "POST",
+            "/api/v1/message/query",
+            json_body={
+                "chatGuid": chat_guid,
+                "limit": 1,
+                "offset": 0,
+                "sort": "DESC",
+                "with": ["attachment", "handle"],
+            },
+            timeout=8,
+        )
+        rows = res.get("data") or []
+        if not rows or not isinstance(rows[0], dict):
+            return None
+        row = rows[0]
+        if row.get("isFromMe") or row.get("isSystemMessage") or row.get("associatedMessageType"):
+            return None
+        handle_obj = row.get("handle") if isinstance(row.get("handle"), dict) else {}
+        sender_addr = str(handle_obj.get("address") or "").strip()
+        sender_name = resolve_name(sender_addr, contacts) if sender_addr else ""
+        text = clean_text(row.get("text"))
+        raw_atts = [
+            a for a in (row.get("attachments") or [])
+            if isinstance(a, dict) and not is_plugin_payload(a)
+        ]
+        thumb_path = ""
+        for att in raw_atts:
+            if is_image_attachment(att):
+                thumb_path = ensure_thumb(
+                    base_url,
+                    password,
+                    str(att.get("guid") or ""),
+                    str(att.get("mimeType") or ""),
+                )
+                if thumb_path:
+                    break
+        if not text and raw_atts:
+            if any(is_image_attachment(a) for a in raw_atts):
+                text = "[Image]" if len(raw_atts) == 1 else f"[{len(raw_atts)} images]"
+            else:
+                text = f"[{sanitize_filename(raw_atts[0].get('transferName') or 'Attachment')}]"
+        return {
+            "senderName": sender_name,
+            "text": text,
+            "thumbPath": thumb_path,
+        }
+    except SystemExit:
+        return None
+    except Exception:
+        return None
+
+
+def cmd_chats(args: argparse.Namespace) -> None:
+    base_url, password = load_config()
+    limit = max(1, min(int(args.limit), 25))
+    contacts = load_contacts_map(base_url, password)
+    seen = load_json_file(SEEN_FILE)
+    notified = load_json_file(NOTIFIED_FILE)
+    prefs = load_json_file(PREFS_FILE)
+    muted = bool(prefs.get("muted", False))
+    active_chat = (args.active_chat or "").strip()
+    allow_notify = bool(args.notify) and (not muted)
+
+    res = bb_json(
+        base_url,
+        password,
+        "POST",
+        "/api/v1/chat/query",
+        json_body={
+            "limit": min(limit + 15, 40),
+            "offset": 0,
+            "with": ["lastMessage", "participants"],
+            "sort": "lastmessage",
+        },
+    )
+
+    chats_out: list[dict[str, Any]] = []
+    unread_chats = 0
+    notify_candidates: list[dict[str, Any]] = []
+    notified_dirty = False
+    is_first_notify_run = not notified
+
+    for row in res.get("data") or []:
+        if not isinstance(row, dict):
+            continue
+        if row.get("isArchived"):
+            continue
+        guid = str(row.get("guid") or "").strip()
+        if not guid:
+            continue
+
+        participants_raw = row.get("participants") or []
+        addresses = [
+            str(p.get("address") or "").strip()
+            for p in participants_raw
+            if isinstance(p, dict) and str(p.get("address") or "").strip()
+        ]
+        is_group = (";+;" in guid) or (row.get("style") == 43) or (len(addresses) > 1)
+        display_name = clean_text(row.get("displayName"))
+        chat_id = str(row.get("chatIdentifier") or "").strip()
+        primary_handle = addresses[0] if addresses else chat_id
+
+        if display_name:
+            title = display_name
+        elif is_group and addresses:
+            names = [resolve_name(a, contacts) for a in addresses[:3]]
+            title = ", ".join(names)
+            if len(addresses) > 3:
+                title += f" +{len(addresses) - 3}"
+        else:
+            title = resolve_name(primary_handle, contacts)
+
+        subtitle = ""
+        if is_group:
+            n = len(addresses)
+            subtitle = f"{n} people" if n > 0 else "Group"
+        else:
+            formatted = format_handle(primary_handle)
+            if title != formatted:
+                subtitle = formatted
+
+        last = row.get("lastMessage") if isinstance(row.get("lastMessage"), dict) else {}
+        last_date = int(last.get("dateCreated") or 0)
+        last_from_me = bool(last.get("isFromMe"))
+        last_assoc = last.get("associatedMessageType")
+        last_text = clean_text(last.get("text"))
+        last_atts = [
+            a for a in (last.get("attachments") or [])
+            if isinstance(a, dict) and not is_plugin_payload(a)
+        ]
+        if not last_text and last_atts:
+            if any(is_image_attachment(a) for a in last_atts):
+                last_text = "[Image]" if len(last_atts) == 1 else f"[{len(last_atts)} images]"
+            else:
+                last_text = f"[{sanitize_filename(last_atts[0].get('transferName') or 'Attachment')}]"
+
+        seen_ts = int(seen.get(guid) or 0)
+        # First run initializes baseline so old history doesn't light up as unread
+        unread = (not last_from_me) and last_date > 0 and seen_ts > 0 and last_date > seen_ts
+        if unread:
+            unread_chats += 1
+
+        # Track desktop notification watermarks per chat
+        prev_notified = int(notified.get(guid) or 0)
+        if last_date > prev_notified:
+            notified[guid] = last_date
+            notified_dirty = True
+            if (
+                not is_first_notify_run
+                and allow_notify
+                and (not last_from_me)
+                and (not last_assoc)
+                and guid != active_chat
+            ):
+                notify_candidates.append({
+                    "guid": guid,
+                    "title": title,
+                    "isGroup": is_group,
+                    "lastText": last_text,
+                    "lastDateMs": last_date,
+                })
+
+        chats_out.append({
+            "guid": guid,
+            "title": title[:100],
+            "subtitle": subtitle[:80],
+            "handle": primary_handle if not is_group else "",
+            "isGroup": is_group,
+            "participantCount": len(addresses),
+            "lastText": last_text[:180],
+            "lastDateMs": last_date,
+            "lastFromMe": last_from_me,
+            "unread": unread,
+        })
+        if len(chats_out) >= limit:
+            break
+
+    # Seed seen baseline for unseen chats on very first run so existing history isn't all unread
+    if not seen and chats_out:
+        baseline = {c["guid"]: c["lastDateMs"] for c in chats_out if c["lastDateMs"] > 0}
+        if baseline:
+            try:
+                save_json_atomic(SEEN_FILE, baseline)
+            except Exception:
+                pass
+
+    # Save updated notification watermarks before firing notifications so a crash never double-notifies
+    if notified_dirty:
+        try:
+            save_json_atomic(NOTIFIED_FILE, notified)
+        except Exception:
+            pass
+
+    notified_sent = 0
+    for cand in notify_candidates[:3]:
+        detail = fetch_latest_incoming_detail(base_url, password, cand["guid"], contacts)
+        if detail is None:
+            # Was a tapback, system message, or own message
+            continue
+        headline = cand["title"]
+        if cand["isGroup"] and detail.get("senderName"):
+            headline = f"{cand['title']}: {detail['senderName']}"
+        body = detail.get("text") or cand["lastText"] or "New message"
+        if send_desktop_notification(cand["guid"], headline, body, detail.get("thumbPath") or ""):
+            notified_sent += 1
+
+    emit({
+        "ok": True,
+        "chats": chats_out,
+        "unreadCount": unread_chats,
+        "muted": muted,
+        "notifiedCount": notified_sent,
+        "fetchedAt": int(time.time() * 1000),
+    })
+
+
+def cmd_messages(args: argparse.Namespace) -> None:
+    base_url, password = load_config()
+    chat_guid = args.chat_guid.strip()
+    if not chat_guid:
+        fail("args", "Missing chat_guid")
+    limit = max(1, min(int(args.limit), 60))
+    # Never block opening a chat on a remote contacts sync if cache exists
+    contacts = load_contacts_map(base_url, password, allow_network=not CONTACTS_CACHE_FILE.is_file())
+
+    # POST /api/v1/message/query avoids BlueBubbles' slow per-message
+    # attributedBody subprocess overhead (~25ms vs ~1.5s on GET chat/:guid/message).
+    res = bb_json(
+        base_url,
+        password,
+        "POST",
+        "/api/v1/message/query",
+        json_body={
+            "chatGuid": chat_guid,
+            "limit": limit + 15,
+            "offset": 0,
+            "sort": "DESC",
+            "with": ["attachment", "handle"],
+        },
+    )
+
+    raw_rows = [r for r in (res.get("data") or []) if isinstance(r, dict)]
+
+    # Separate tapbacks/reactions from normal messages
+    reactions_by_target: dict[str, dict[str, int]] = {}
+    normal_rows: list[dict[str, Any]] = []
+    max_date = 0
+
+    for row in raw_rows:
+        date_ms = int(row.get("dateCreated") or 0)
+        if date_ms > max_date:
+            max_date = date_ms
+        assoc_type = row.get("associatedMessageType")
+        if assoc_type:
+            assoc_guid = str(row.get("associatedMessageGuid") or "")
+            target = re.sub(r"^(?:p:\d+/|bp:)", "", assoc_guid)
+            t = str(assoc_type).lower()
+            if target and not t.startswith("-"):
+                label = TAPBACK_LABELS.get(t)
+                if label:
+                    bucket = reactions_by_target.setdefault(target, {})
+                    bucket[label] = bucket.get(label, 0) + 1
+            continue
+        if row.get("isSystemMessage"):
+            continue
+        normal_rows.append(row)
+
+    # Keep latest `limit` messages, ordered oldest -> newest
+    normal_rows = list(reversed(normal_rows[:limit]))
+
+    # Instant return: only attach already-cached thumbnails here; QML fetches
+    # uncached thumbnails asynchronously in parallel via `fetch-thumbs`.
+    messages_out: list[dict[str, Any]] = []
+
+    for idx, row in enumerate(normal_rows):
+        guid = str(row.get("guid") or f"msg-{idx}")
+        text = clean_text(row.get("text"))
+        is_from_me = bool(row.get("isFromMe"))
+        date_ms = int(row.get("dateCreated") or 0)
+        handle_obj = row.get("handle") if isinstance(row.get("handle"), dict) else {}
+        sender_addr = str(handle_obj.get("address") or "").strip()
+        sender_name = "" if is_from_me else resolve_name(sender_addr, contacts)
+
+        atts_out: list[dict[str, Any]] = []
+        raw_atts = [
+            a for a in (row.get("attachments") or [])
+            if isinstance(a, dict) and not is_plugin_payload(a)
+        ]
+        for att in raw_atts[:6]:
+            att_guid = str(att.get("guid") or "").strip()
+            if not att_guid:
+                continue
+            img = is_image_attachment(att)
+            thumb_path = find_cached_thumb(att_guid) if img else ""
+            atts_out.append({
+                "guid": att_guid,
+                "name": sanitize_filename(att.get("transferName") or "attachment"),
+                "mimeType": str(att.get("mimeType") or ""),
+                "totalBytes": int(att.get("totalBytes") or 0),
+                "isImage": img,
+                "thumbPath": thumb_path,
+            })
+
+        if not text and not atts_out:
+            continue
+
+        reacts = reactions_by_target.get(guid) or {}
+        react_list = [
+            f"{label} {cnt}" if cnt > 1 else label
+            for label, cnt in reacts.items()
+        ]
+
+        messages_out.append({
+            "guid": guid,
+            "text": text[:2000],
+            "isFromMe": is_from_me,
+            "dateMs": date_ms,
+            "senderName": sender_name[:80],
+            "attachments": atts_out,
+            "reactions": react_list,
+        })
+
+    # Record chat as locally seen (and notified, so reading suppresses alerts)
+    if max_date > 0:
+        seen = load_json_file(SEEN_FILE)
+        if max_date > int(seen.get(chat_guid) or 0):
+            seen[chat_guid] = max_date
+            try:
+                save_json_atomic(SEEN_FILE, seen)
+            except Exception:
+                pass
+        notified = load_json_file(NOTIFIED_FILE)
+        if max_date > int(notified.get(chat_guid) or 0):
+            notified[chat_guid] = max_date
+            try:
+                save_json_atomic(NOTIFIED_FILE, notified)
+            except Exception:
+                pass
+
+    emit({
+        "ok": True,
+        "chatGuid": chat_guid,
+        "messages": messages_out,
+        "fetchedAt": int(time.time() * 1000),
+    })
+
+
+def cmd_fetch_thumbs(args: argparse.Namespace) -> None:
+    """Download image thumbnails in parallel and stream one JSON line per result."""
+    base_url, password = load_config()
+    guids = [g.strip() for g in (args.guids or []) if g and g.strip()][:24]
+    if not guids:
+        sys.exit(0)
+
+    def worker(guid: str) -> dict[str, Any]:
+        path = ensure_thumb(base_url, password, guid)
+        return {"guid": guid, "thumbPath": path, "ok": bool(path)}
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        futures = [pool.submit(worker, g) for g in guids]
+        for fut in concurrent.futures.as_completed(futures):
+            try:
+                res = fut.result()
+            except Exception:
+                continue
+            sys.stdout.write(json.dumps(res, ensure_ascii=False) + "\n")
+            sys.stdout.flush()
+
+    prune_old_cache(ATTACHMENTS_DIR, max_files=240)
+    sys.exit(0)
+
+
+def build_multipart(
+    fields: list[tuple[str, str]],
+    file_field: str,
+    filename: str,
+    mime_type: str,
+    file_bytes: bytes,
+) -> tuple[bytes, str]:
+    boundary = f"----OmarchyIMessage{uuid.uuid4().hex}"
+    parts: list[bytes] = []
+    for name, value in fields:
+        parts.append(
+            (
+                f"--{boundary}\r\n"
+                f'Content-Disposition: form-data; name="{name}"\r\n\r\n'
+                f"{value}\r\n"
+            ).encode("utf-8")
+        )
+    safe_name = filename.replace('"', "_").replace("\r", "").replace("\n", "")
+    parts.append(
+        (
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="{file_field}"; filename="{safe_name}"\r\n'
+            f"Content-Type: {mime_type}\r\n\r\n"
+        ).encode("utf-8")
+    )
+    parts.append(file_bytes)
+    parts.append(f"\r\n--{boundary}--\r\n".encode("utf-8"))
+    return b"".join(parts), f"multipart/form-data; boundary={boundary}"
+
+
+def send_text_request(base_url: str, password: str, chat_guid: str, text: str) -> dict[str, Any]:
+    return bb_json(
+        base_url,
+        password,
+        "POST",
+        "/api/v1/message/text",
+        json_body={
+            "chatGuid": chat_guid,
+            "tempGuid": f"omarchy-{uuid.uuid4()}",
+            "message": text,
+            "method": "private-api",
+        },
+        timeout=30,
+    )
+
+
+def send_attachment_request(
+    base_url: str, password: str, chat_guid: str, file_path: Path
+) -> dict[str, Any]:
+    if not file_path.is_file():
+        fail("file", "Selected file does not exist")
+    size = file_path.stat().st_size
+    if size <= 0:
+        fail("file", "Selected file is empty")
+    if size > MAX_UPLOAD_BYTES:
+        fail("file", f"File exceeds {MAX_UPLOAD_BYTES // (1024 * 1024)} MB limit")
+
+    file_bytes = file_path.read_bytes()
+    name = sanitize_filename(file_path.name, fallback="image.png")
+    mime_type, _ = mimetypes.guess_type(name)
+    mime_type = mime_type or "application/octet-stream"
+
+    body, ctype = build_multipart(
+        fields=[
+            ("chatGuid", chat_guid),
+            ("tempGuid", f"omarchy-att-{uuid.uuid4()}"),
+            ("name", name),
+            ("method", "private-api"),
+        ],
+        file_field="attachment",
+        filename=name,
+        mime_type=mime_type,
+        file_bytes=file_bytes,
+    )
+    return bb_json(
+        base_url,
+        password,
+        "POST",
+        "/api/v1/message/attachment",
+        raw_body=body,
+        content_type=ctype,
+        timeout=UPLOAD_TIMEOUT_SEC,
+    )
+
+
+def cmd_send(args: argparse.Namespace) -> None:
+    base_url, password = load_config()
+    chat_guid = args.chat_guid.strip()
+    text = (args.text or "").strip()
+    file_arg = (args.file or "").strip()
+
+    if not chat_guid:
+        fail("args", "Missing chat_guid")
+    if not text and not file_arg:
+        fail("args", "Nothing to send")
+
+    sent_guids: list[str] = []
+    sent_date_ms = 0
+    if file_arg:
+        res_att = send_attachment_request(base_url, password, chat_guid, Path(file_arg).expanduser())
+        att_data = res_att.get("data") if isinstance(res_att.get("data"), dict) else {}
+        if att_data.get("guid"):
+            sent_guids.append(str(att_data["guid"]))
+        sent_date_ms = max(sent_date_ms, int(att_data.get("dateCreated") or 0))
+
+    if text:
+        res_txt = send_text_request(base_url, password, chat_guid, text)
+        txt_data = res_txt.get("data") if isinstance(res_txt.get("data"), dict) else {}
+        if txt_data.get("guid"):
+            sent_guids.append(str(txt_data["guid"]))
+        sent_date_ms = max(sent_date_ms, int(txt_data.get("dateCreated") or 0))
+
+    emit({"ok": True, "guids": sent_guids, "dateMs": sent_date_ms or int(time.time() * 1000)})
+
+
+def parse_recipient_addresses(raw: str) -> list[str]:
+    parts = re.split(r"[,;]+", raw or "")
+    out: list[str] = []
+    seen: set[str] = set()
+    for part in parts:
+        norm = normalize_handle(part)
+        if not norm:
+            continue
+        # Basic sanity check: either email-shaped or has >= 5 digits
+        if "@" in norm:
+            if not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", norm):
+                continue
+        else:
+            digits = re.sub(r"\D", "", norm)
+            if len(digits) < 5 or len(digits) > 16:
+                continue
+        if norm not in seen:
+            seen.add(norm)
+            out.append(norm)
+    return out[:20]
+
+
+def find_existing_direct_chat(base_url: str, password: str, target_handle: str) -> dict[str, Any] | None:
+    try:
+        res = bb_json(
+            base_url,
+            password,
+            "POST",
+            "/api/v1/chat/query",
+            json_body={"limit": 50, "offset": 0, "with": ["participants"], "sort": "lastmessage"},
+            timeout=10,
+        )
+    except SystemExit:
+        return None
+    for row in res.get("data") or []:
+        if not isinstance(row, dict):
+            continue
+        guid = str(row.get("guid") or "").strip()
+        if not guid or ";+;" in guid or row.get("style") == 43:
+            continue
+        parts = row.get("participants") or []
+        addrs = [normalize_handle(str(p.get("address") or "")) for p in parts if isinstance(p, dict)]
+        cid = normalize_handle(str(row.get("chatIdentifier") or ""))
+        if len(addrs) <= 1 and (target_handle in addrs or target_handle == cid):
+            return row
+    return None
+
+
+def cmd_new_chat(args: argparse.Namespace) -> None:
+    base_url, password = load_config()
+    addresses = parse_recipient_addresses(args.to)
+    text = (args.text or "").strip()
+    file_arg = (args.file or "").strip()
+    service = "SMS" if str(args.service or "").strip().upper() == "SMS" else "iMessage"
+
+    if not addresses:
+        fail("args", "Enter a valid phone number or email address")
+    if not text and not file_arg:
+        fail("args", "Enter a message or attach a file")
+
+    contacts = load_contacts_map(base_url, password, allow_network=not CONTACTS_CACHE_FILE.is_file())
+    chat_guid = ""
+    sent_guids: list[str] = []
+    sent_date_ms = 0
+
+    # Reuse an existing 1:1 thread if one already exists for this recipient
+    if len(addresses) == 1:
+        existing = find_existing_direct_chat(base_url, password, addresses[0])
+        if existing and existing.get("guid"):
+            chat_guid = str(existing["guid"]).strip()
+
+    if chat_guid:
+        if file_arg:
+            res_att = send_attachment_request(base_url, password, chat_guid, Path(file_arg).expanduser())
+            att_data = res_att.get("data") if isinstance(res_att.get("data"), dict) else {}
+            if att_data.get("guid"):
+                sent_guids.append(str(att_data["guid"]))
+            sent_date_ms = max(sent_date_ms, int(att_data.get("dateCreated") or 0))
+        if text:
+            res_txt = send_text_request(base_url, password, chat_guid, text)
+            txt_data = res_txt.get("data") if isinstance(res_txt.get("data"), dict) else {}
+            if txt_data.get("guid"):
+                sent_guids.append(str(txt_data["guid"]))
+            sent_date_ms = max(sent_date_ms, int(txt_data.get("dateCreated") or 0))
+    else:
+        payload = {
+            "addresses": addresses,
+            "message": text,
+            "method": "private-api",
+            "service": service,
+            "tempGuid": f"omarchy-new-{uuid.uuid4()}",
+        }
+        res_new = bb_json(
+            base_url,
+            password,
+            "POST",
+            "/api/v1/chat/new",
+            json_body=payload,
+            timeout=30,
+        )
+        chat_data = res_new.get("data") if isinstance(res_new.get("data"), dict) else {}
+        chat_guid = str(chat_data.get("guid") or "").strip()
+        if not chat_guid:
+            fail("newChat", "BlueBubbles did not return a chat GUID")
+        for m in chat_data.get("messages") or []:
+            if isinstance(m, dict):
+                if m.get("guid"):
+                    sent_guids.append(str(m["guid"]))
+                sent_date_ms = max(sent_date_ms, int(m.get("dateCreated") or 0))
+        if file_arg:
+            res_att = send_attachment_request(base_url, password, chat_guid, Path(file_arg).expanduser())
+            att_data = res_att.get("data") if isinstance(res_att.get("data"), dict) else {}
+            if att_data.get("guid"):
+                sent_guids.append(str(att_data["guid"]))
+            sent_date_ms = max(sent_date_ms, int(att_data.get("dateCreated") or 0))
+
+    is_group = len(addresses) > 1 or ";+;" in chat_guid
+    if is_group:
+        names = [resolve_name(a, contacts) for a in addresses[:3]]
+        title = ", ".join(names) + (f" +{len(addresses) - 3}" if len(addresses) > 3 else "")
+        subtitle = f"{len(addresses)} people"
+        handle = ""
+    else:
+        handle = addresses[0]
+        title = resolve_name(handle, contacts)
+        formatted = format_handle(handle)
+        subtitle = formatted if title != formatted else ""
+
+    now_ms = sent_date_ms or int(time.time() * 1000)
+    emit({
+        "ok": True,
+        "guids": sent_guids,
+        "dateMs": now_ms,
+        "chat": {
+            "index": 0,
+            "guid": chat_guid,
+            "title": title[:100],
+            "subtitle": subtitle[:80],
+            "handle": handle,
+            "isGroup": is_group,
+            "participantCount": len(addresses),
+            "lastText": (text or "[Image]")[:180],
+            "lastDateMs": now_ms,
+            "lastFromMe": True,
+            "unread": False,
+        },
+    })
+
+
+def cmd_contacts(_args: argparse.Namespace) -> None:
+    base_url, password = load_config()
+    contacts = load_contacts_map(base_url, password, allow_network=not CONTACTS_CACHE_FILE.is_file())
+    items = [
+        {
+            "handle": handle,
+            "name": name[:80],
+            "displayHandle": format_handle(handle)[:80],
+        }
+        for handle, name in sorted(contacts.items(), key=lambda kv: kv[1].lower())
+    ][:200]
+    emit({"ok": True, "contacts": items})
+
+
+def cmd_check(args: argparse.Namespace) -> None:
+    checks: dict[str, Any] = {
+        "configPath": str(CONFIG_FILE),
+        "configExists": CONFIG_FILE.is_file(),
+        "configModeOk": False,
+        "wlPaste": bool(shutil.which("wl-paste")),
+        "xdgOpen": bool(shutil.which("xdg-open")),
+        "notifySend": bool(shutil.which("omarchy-notification-send")),
+        "serverOk": False,
+        "serverVersion": "",
+        "privateApi": False,
+        "helperConnected": False,
+        "imessageAccount": "",
+    }
+    if CONFIG_FILE.is_file():
+        mode = stat.S_IMODE(CONFIG_FILE.stat().st_mode)
+        checks["configModeOk"] = (mode & 0o077) == 0
+
+    try:
+        base_url, password = load_config()
+        checks["url"] = base_url
+        info = bb_json(base_url, password, "GET", "/api/v1/server/info", timeout=8)
+        data = info.get("data") if isinstance(info.get("data"), dict) else {}
+        checks["serverOk"] = True
+        checks["serverVersion"] = str(data.get("server_version") or "")
+        checks["privateApi"] = bool(data.get("private_api"))
+        checks["helperConnected"] = bool(data.get("helper_connected"))
+        checks["imessageAccount"] = str(data.get("detected_imessage") or "")
+    except SystemExit:
+        checks["serverOk"] = False
+
+    ok = checks["serverOk"] and checks["privateApi"] and checks["helperConnected"]
+    if args.json:
+        emit({"ok": ok, "checks": checks}, code=0 if ok else 1)
+
+    print(f"config:      {'ok' if checks['configExists'] else 'missing'} ({checks['configPath']})"
+          + ("" if (not checks["configExists"] or checks["configModeOk"]) else " [WARN: run chmod 600]"))
+    print(f"BlueBubbles: {'ok' if checks['serverOk'] else 'FAILED'}"
+          + (f" (v{checks['serverVersion']}, {checks.get('url', '')})" if checks["serverOk"] else ""))
+    print(f"Private API: {'on' if checks['privateApi'] else 'OFF'} / helper {'connected' if checks['helperConnected'] else 'DISCONNECTED'}")
+    print(f"tools:       wl-paste={'ok' if checks['wlPaste'] else 'missing'}, "
+          f"xdg-open={'ok' if checks['xdgOpen'] else 'missing'}, "
+          f"omarchy-notification-send={'ok' if checks['notifySend'] else 'missing'}")
+    sys.exit(0 if ok else 1)
+
+
+def cmd_open_attachment(args: argparse.Namespace) -> None:
+    base_url, password = load_config()
+    att_guid = args.att_guid.strip()
+    if not att_guid:
+        fail("args", "Missing attachment guid")
+    safe_name = sanitize_filename(args.name or "attachment")
+    ATTACHMENTS_DIR.mkdir(parents=True, exist_ok=True)
+    dest = ATTACHMENTS_DIR / f"full_{safe_guid_hash(att_guid)}_{safe_name}"
+    if not (dest.is_file() and dest.stat().st_size > 0):
+        enc_guid = urllib.parse.quote(att_guid, safe="")
+        raw, _ = bb_request(
+            base_url,
+            password,
+            "GET",
+            f"/api/v1/attachment/{enc_guid}/download",
+            timeout=30,
+            max_bytes=MAX_DOWNLOAD_BYTES,
+        )
+        tmp = dest.with_suffix(dest.suffix + f".tmp.{os.getpid()}")
+        tmp.write_bytes(raw)
+        os.chmod(tmp, 0o600)
+        tmp.replace(dest)
+    emit({"ok": True, "path": str(dest)})
+
+
+def _unescape_vcard(val: str) -> str:
+    return (
+        val.replace("\\n", " ")
+        .replace("\\N", " ")
+        .replace("\\,", ",")
+        .replace("\\;", ";")
+        .replace("\\\\", "\\")
+        .strip()
+    )
+
+
+def _decode_vcard_value(raw_val: str, params_upper: str) -> str:
+    val = raw_val
+    if "ENCODING=QUOTED-PRINTABLE" in params_upper or ";QUOTED-PRINTABLE" in params_upper:
+        try:
+            val = quopri.decodestring(val.encode("utf-8", "ignore")).decode("utf-8", "replace")
+        except Exception:
+            pass
+    return _unescape_vcard(val)
+
+
+def parse_vcard_text(text: str) -> list[dict[str, Any]]:
+    """Parse vCard 2.1/3.0/4.0 content into normalized contact records."""
+    # Unfold RFC 2426 / 6350 folded lines (CRLF/LF followed by space or tab)
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    unfolded = re.sub(r"\n[ \t]", "", normalized)
+
+    records: list[dict[str, Any]] = []
+    in_card = False
+    cur: dict[str, Any] = {}
+
+    for line in unfolded.split("\n"):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        upper = stripped.upper()
+        if upper == "BEGIN:VCARD":
+            in_card = True
+            cur = {"fn": "", "first": "", "last": "", "org": "", "phones": [], "emails": []}
+            continue
+        if upper == "END:VCARD":
+            if in_card:
+                display = clean_text(cur["fn"])[:80]
+                first = clean_text(cur["first"])[:60]
+                last = clean_text(cur["last"])[:60]
+                org = clean_text(cur["org"])[:80]
+                if not display:
+                    display = f"{first} {last}".strip() or org
+                if not first and not last and display:
+                    parts = display.split(" ", 1)
+                    first = parts[0][:60]
+                    last = parts[1][:60] if len(parts) > 1 else ""
+                phones = list(dict.fromkeys(cur["phones"]))
+                emails = list(dict.fromkeys(cur["emails"]))
+                if display and (phones or emails):
+                    records.append({
+                        "firstName": first,
+                        "lastName": last,
+                        "displayName": display,
+                        "phoneNumbers": phones,
+                        "emails": emails,
+                    })
+            in_card = False
+            continue
+        if not in_card or ":" not in line:
+            continue
+
+        header, raw_val = line.split(":", 1)
+        # Strip optional vCard group prefix like item1.TEL
+        if "." in header.split(";", 1)[0]:
+            header = header.split(".", 1)[1]
+        h_parts = header.split(";")
+        prop = h_parts[0].strip().upper()
+        params_upper = ";" + ";".join(p.strip().upper() for p in h_parts[1:])
+
+        if prop == "FN":
+            cur["fn"] = _decode_vcard_value(raw_val, params_upper)
+        elif prop == "N":
+            # N:Family;Given;Additional;Prefix;Suffix
+            n_val = raw_val
+            if "ENCODING=QUOTED-PRINTABLE" in params_upper or ";QUOTED-PRINTABLE" in params_upper:
+                try:
+                    n_val = quopri.decodestring(n_val.encode("utf-8", "ignore")).decode("utf-8", "replace")
+                except Exception:
+                    pass
+            n_parts = n_val.split(";")
+            last = _unescape_vcard(n_parts[0]) if len(n_parts) > 0 else ""
+            first = _unescape_vcard(n_parts[1]) if len(n_parts) > 1 else ""
+            if first or last:
+                cur["first"] = first
+                cur["last"] = last
+        elif prop == "ORG":
+            org_parts = [p for p in _decode_vcard_value(raw_val, params_upper).split(";") if p.strip()]
+            if org_parts:
+                cur["org"] = org_parts[0].strip()
+        elif prop == "TEL":
+            val = _decode_vcard_value(raw_val, params_upper)
+            if val.lower().startswith("tel:"):
+                val = val[4:]
+            norm = normalize_handle(val)
+            digits = re.sub(r"\D", "", norm)
+            if norm and 5 <= len(digits) <= 16:
+                cur["phones"].append(norm)
+        elif prop == "EMAIL":
+            val = _decode_vcard_value(raw_val, params_upper)
+            if val.lower().startswith("mailto:"):
+                val = val[7:]
+            norm = normalize_handle(val)
+            if norm and "@" in norm and re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", norm):
+                cur["emails"].append(norm)
+
+    return records
+
+
+def import_vcard_file(vcf_path: Path, push_to_server: bool = False) -> dict[str, Any]:
+    if not vcf_path.is_file():
+        fail("file", "vCard file does not exist")
+    size = vcf_path.stat().st_size
+    if size <= 0:
+        fail("file", "vCard file is empty")
+    if size > MAX_VCARD_BYTES:
+        fail("file", f"vCard file exceeds {MAX_VCARD_BYTES // (1024 * 1024)} MB limit")
+
+    raw_bytes = vcf_path.read_bytes()
+    try:
+        text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        text = raw_bytes.decode("latin-1", "replace")
+
+    records = parse_vcard_text(text)
+    if not records:
+        fail("file", "No contacts with phone numbers or emails found in vCard")
+
+    handle_map: dict[str, str] = {}
+    for rec in records:
+        name = rec["displayName"]
+        for ph in rec["phoneNumbers"]:
+            handle_map[ph] = name
+        for em in rec["emails"]:
+            handle_map[em] = name
+
+    save_json_atomic(IMPORTED_CONTACTS_FILE, handle_map)
+    CONTACTS_CACHE_FILE.unlink(missing_ok=True)
+
+    pushed = False
+    server_count = 0
+    server_errors = 0
+    if push_to_server:
+        base_url, password = load_config()
+        pushed = True
+        batch_size = 50
+        for i in range(0, len(records), batch_size):
+            batch = records[i:i + batch_size]
+            res = bb_json(
+                base_url,
+                password,
+                "POST",
+                "/api/v1/contact",
+                json_body=batch,
+                timeout=30,
+            )
+            data = res.get("data")
+            if isinstance(data, list):
+                server_count += len(data)
+            meta = res.get("metadata") if isinstance(res.get("metadata"), dict) else {}
+            errs = meta.get("errors")
+            if isinstance(errs, list):
+                server_errors += len(errs)
+
+    return {
+        "ok": True,
+        "contactsParsed": len(records),
+        "handlesImported": len(handle_map),
+        "pushedToServer": pushed,
+        "serverCount": server_count,
+        "serverErrors": server_errors,
+    }
+
+
+def cmd_import_vcard(args: argparse.Namespace) -> None:
+    res = import_vcard_file(Path(args.vcf_file).expanduser(), push_to_server=bool(args.push_to_server))
+    emit(res)
+
+
+def _pick_file_portal(
+    title: str = "Attach image or file",
+    accept_label: str = "Attach",
+    filter_specs: list[tuple[str, list[tuple[int, str]]]] | None = None,
+) -> str | None:
+    import gi  # type: ignore
+
+    gi.require_version("Gio", "2.0")
+    gi.require_version("GLib", "2.0")
+    from gi.repository import Gio, GLib  # type: ignore
+
+    bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+    sender = bus.get_unique_name().lstrip(":").replace(".", "_")
+    token = f"omarchy_imsg_{uuid.uuid4().hex[:12]}"
+    expected_path = f"/org/freedesktop/portal/desktop/request/{sender}/{token}"
+
+    loop = GLib.MainLoop()
+    result: dict[str, Any] = {"done": False, "path": None}
+
+    def on_response(_conn, _sender, _obj_path, _iface, _signal, params):
+        code, results = params.unpack()
+        if code == 0:
+            uris = results.get("uris") or []
+            if uris:
+                parsed = urllib.parse.urlparse(uris[0])
+                if parsed.scheme == "file":
+                    result["path"] = urllib.parse.unquote(parsed.path)
+        result["done"] = True
+        loop.quit()
+
+    sub_id = bus.signal_subscribe(
+        "org.freedesktop.portal.Desktop",
+        "org.freedesktop.portal.Request",
+        "Response",
+        expected_path,
+        None,
+        Gio.DBusSignalFlags.NO_MATCH_RULE,
+        on_response,
+    )
+
+    # Safety timeout so a closed/broken portal never hangs forever
+    def on_timeout():
+        if not result["done"]:
+            loop.quit()
+        return False
+
+    GLib.timeout_add_seconds(300, on_timeout)
+
+    default_filters = [
+        (
+            "Images",
+            [
+                (0, "*.png"),
+                (0, "*.jpg"),
+                (0, "*.jpeg"),
+                (0, "*.webp"),
+                (0, "*.gif"),
+                (0, "*.heic"),
+            ],
+        ),
+        ("All files", [(0, "*")]),
+    ]
+    filters = GLib.Variant("a(sa(us))", filter_specs or default_filters)
+    options = {
+        "handle_token": GLib.Variant("s", token),
+        "multiple": GLib.Variant("b", False),
+        "accept_label": GLib.Variant("s", accept_label),
+        "filters": filters,
+    }
+    try:
+        bus.call_sync(
+            "org.freedesktop.portal.Desktop",
+            "/org/freedesktop/portal/desktop",
+            "org.freedesktop.portal.FileChooser",
+            "OpenFile",
+            GLib.Variant("(ssa{sv})", ("", title, options)),
+            GLib.VariantType("(o)"),
+            Gio.DBusCallFlags.NONE,
+            10000,
+            None,
+        )
+        loop.run()
+    finally:
+        bus.signal_unsubscribe(sub_id)
+    return result["path"]
+
+
+def _pick_file_zenity(title: str = "Attach image or file", filter_args: list[str] | None = None) -> str | None:
+    cmd = ["zenity", "--file-selection", f"--title={title}"]
+    if filter_args:
+        cmd.extend(filter_args)
+    else:
+        cmd.extend([
+            "--file-filter=Images | *.png *.jpg *.jpeg *.webp *.gif *.heic",
+            "--file-filter=All files | *",
+        ])
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if proc.returncode == 0 and proc.stdout.strip():
+        return proc.stdout.strip().splitlines()[0]
+    return None
+
+
+def cmd_pick_vcard(args: argparse.Namespace) -> None:
+    picked: str | None = None
+    portal_err: str | None = None
+    vcf_filters = [("vCard contacts", [(0, "*.vcf"), (0, "*.VCF")]), ("All files", [(0, "*")])]
+    try:
+        picked = _pick_file_portal(title="Import contacts (.vcf)", accept_label="Import", filter_specs=vcf_filters)
+    except Exception as exc:
+        portal_err = str(exc)
+        try:
+            picked = _pick_file_zenity(
+                title="Import contacts (.vcf)",
+                filter_args=["--file-filter=vCard contacts | *.vcf *.VCF", "--file-filter=All files | *"],
+            )
+        except FileNotFoundError:
+            fail("picker", f"File chooser unavailable: {portal_err}")
+    if not picked:
+        emit({"ok": False, "cancelled": True})
+    emit(import_vcard_file(Path(picked).expanduser(), push_to_server=bool(args.push_to_server)))
+
+
+def _file_payload(path_str: str) -> dict[str, Any]:
+    p = Path(path_str).expanduser().resolve()
+    if not p.is_file():
+        fail("file", "File does not exist")
+    size = p.stat().st_size
+    if size > MAX_UPLOAD_BYTES:
+        fail("file", f"File exceeds {MAX_UPLOAD_BYTES // (1024 * 1024)} MB limit")
+    mime_type, _ = mimetypes.guess_type(p.name)
+    mime_type = mime_type or "application/octet-stream"
+    return {
+        "ok": True,
+        "path": str(p),
+        "name": sanitize_filename(p.name),
+        "size": size,
+        "mimeType": mime_type,
+        "isImage": mime_type.startswith("image/"),
+    }
+
+
+def cmd_pick_file(_args: argparse.Namespace) -> None:
+    picked: str | None = None
+    portal_err: str | None = None
+    try:
+        picked = _pick_file_portal()
+    except Exception as exc:
+        portal_err = str(exc)
+        try:
+            picked = _pick_file_zenity()
+        except FileNotFoundError:
+            fail("picker", f"File chooser unavailable: {portal_err}")
+    if not picked:
+        emit({"ok": False, "cancelled": True})
+    emit(_file_payload(picked))
+
+
+def cmd_paste_clipboard(_args: argparse.Namespace) -> None:
+    try:
+        types_proc = subprocess.run(
+            ["wl-paste", "--list-types"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+    except FileNotFoundError:
+        fail("clipboard", "wl-paste not installed")
+    except subprocess.TimeoutExpired:
+        fail("clipboard", "Clipboard timed out")
+
+    types = [t.strip() for t in types_proc.stdout.splitlines() if t.strip()]
+    for preferred in ("image/png", "image/jpeg", "image/webp", "image/gif"):
+        if preferred in types:
+            raw_proc = subprocess.run(
+                ["wl-paste", "--no-newline", "--type", preferred],
+                capture_output=True,
+                timeout=5,
+                check=False,
+            )
+            if raw_proc.returncode == 0 and raw_proc.stdout:
+                if len(raw_proc.stdout) > MAX_UPLOAD_BYTES:
+                    fail("file", "Clipboard image exceeds 25 MB limit")
+                CLIPBOARD_DIR.mkdir(parents=True, exist_ok=True)
+                ext = IMAGE_MIMES[preferred]
+                dest = CLIPBOARD_DIR / f"clip-{int(time.time() * 1000)}{ext}"
+                dest.write_bytes(raw_proc.stdout)
+                os.chmod(dest, 0o600)
+                prune_old_cache(CLIPBOARD_DIR, max_files=20)
+                emit(_file_payload(str(dest)))
+
+    if "text/uri-list" in types:
+        uri_proc = subprocess.run(
+            ["wl-paste", "--no-newline", "--type", "text/uri-list"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+        for line in uri_proc.stdout.splitlines():
+            line = line.strip()
+            if line.startswith("file://"):
+                parsed = urllib.parse.urlparse(line)
+                candidate = urllib.parse.unquote(parsed.path)
+                if Path(candidate).is_file():
+                    emit(_file_payload(candidate))
+
+    emit({"ok": False, "reason": "no-image"})
+
+
+def cmd_set_alias(args: argparse.Namespace) -> None:
+    handle = normalize_handle(args.handle)
+    name = clean_text(args.name)[:80]
+    if not handle:
+        fail("args", "Missing handle")
+    aliases = load_json_file(ALIASES_FILE)
+    if name:
+        aliases[handle] = name
+    else:
+        aliases.pop(handle, None)
+    save_json_atomic(ALIASES_FILE, aliases)
+    emit({"ok": True, "handle": handle, "name": name})
+
+
+def cmd_set_muted(args: argparse.Namespace) -> None:
+    val = str(args.state).strip().lower() in ("1", "true", "yes", "on")
+    prefs = load_json_file(PREFS_FILE)
+    prefs["muted"] = val
+    save_json_atomic(PREFS_FILE, prefs)
+    emit({"ok": True, "muted": val})
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(prog="bridge.py")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_chats = sub.add_parser("chats")
+    p_chats.add_argument("--limit", type=int, default=10)
+    p_chats.add_argument("--notify", action="store_true")
+    p_chats.add_argument("--active-chat", default="")
+    p_chats.set_defaults(func=cmd_chats)
+
+    p_msgs = sub.add_parser("messages")
+    p_msgs.add_argument("chat_guid")
+    p_msgs.add_argument("--limit", type=int, default=30)
+    p_msgs.set_defaults(func=cmd_messages)
+
+    p_thumbs = sub.add_parser("fetch-thumbs")
+    p_thumbs.add_argument("guids", nargs="*")
+    p_thumbs.set_defaults(func=cmd_fetch_thumbs)
+
+    p_send = sub.add_parser("send")
+    p_send.add_argument("chat_guid")
+    p_send.add_argument("--text", default="")
+    p_send.add_argument("--file", default="")
+    p_send.set_defaults(func=cmd_send)
+
+    p_new = sub.add_parser("new-chat")
+    p_new.add_argument("--to", required=True)
+    p_new.add_argument("--text", default="")
+    p_new.add_argument("--file", default="")
+    p_new.add_argument("--service", default="iMessage")
+    p_new.set_defaults(func=cmd_new_chat)
+
+    p_contacts = sub.add_parser("contacts")
+    p_contacts.set_defaults(func=cmd_contacts)
+
+    p_import_vcf = sub.add_parser("import-vcard")
+    p_import_vcf.add_argument("vcf_file")
+    p_import_vcf.add_argument("--push-to-server", action="store_true")
+    p_import_vcf.set_defaults(func=cmd_import_vcard)
+
+    p_pick_vcf = sub.add_parser("pick-vcard")
+    p_pick_vcf.add_argument("--push-to-server", action="store_true")
+    p_pick_vcf.set_defaults(func=cmd_pick_vcard)
+
+    p_check = sub.add_parser("check")
+    p_check.add_argument("--json", action="store_true")
+    p_check.set_defaults(func=cmd_check)
+
+    p_open = sub.add_parser("open-attachment")
+    p_open.add_argument("att_guid")
+    p_open.add_argument("--name", default="attachment")
+    p_open.set_defaults(func=cmd_open_attachment)
+
+    p_pick = sub.add_parser("pick-file")
+    p_pick.set_defaults(func=cmd_pick_file)
+
+    p_paste = sub.add_parser("paste-clipboard")
+    p_paste.set_defaults(func=cmd_paste_clipboard)
+
+    p_alias = sub.add_parser("set-alias")
+    p_alias.add_argument("handle")
+    p_alias.add_argument("name")
+    p_alias.set_defaults(func=cmd_set_alias)
+
+    p_mute = sub.add_parser("set-muted")
+    p_mute.add_argument("state")
+    p_mute.set_defaults(func=cmd_set_muted)
+
+    args = parser.parse_args(argv)
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

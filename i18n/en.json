@@ -1,0 +1,60 @@
+{
+  "bar.tooltipEmpty": "Messages",
+  "bar.tooltipCount": {
+    "one": "%1 unread message",
+    "other": "%1 unread messages"
+  },
+  "hero.title": "Messages",
+  "hero.meta": {
+    "one": "%1 conversation",
+    "other": "%1 conversations"
+  },
+  "hero.metaUnread": {
+    "one": "%1 unread · %2 conversations",
+    "other": "%1 unread · %2 conversations"
+  },
+  "action.newMessage": "New message",
+  "action.refresh": "Refresh",
+  "action.mute": "Mute notifications",
+  "action.unmute": "Unmute notifications",
+  "action.back": "Back to conversations",
+  "action.attach": "Attach image or file",
+  "action.paste": "Paste image from clipboard",
+  "action.send": "Send message",
+  "action.removeAttachment": "Remove attachment",
+  "action.rename": "Name this contact",
+  "action.saveName": "Save contact name",
+  "action.openAttachment": "Open attachment",
+  "action.importContacts": "Import contacts (.vcf)",
+  "action.switchService": "Switch between iMessage and SMS",
+  "compose.title": "New message",
+  "compose.toPlaceholder": "Phone number or Apple ID...",
+  "compose.messagePlaceholder": "Write a message...",
+  "compose.hint": "Comma-separate addresses for a group chat.",
+  "preview.you": "You: %1",
+  "preview.empty": "No messages yet",
+  "composer.placeholder": "Message...",
+  "composer.sending": "Sending...",
+  "message.sending": "Sending...",
+  "attachment.loadingImage": "Loading image...",
+  "rename.placeholder": "Contact name...",
+  "empty.loading": "Loading conversations...",
+  "empty.none": "No conversations found.",
+  "empty.threadLoading": "Loading messages...",
+  "empty.threadNone": "No messages in this conversation.",
+  "status.noClipboardImage": "No image in clipboard.",
+  "status.importedContacts": {
+    "one": "Imported %1 contact.",
+    "other": "Imported %1 contacts."
+  },
+  "error.config": "BlueBubbles config missing (~/.config/omarchy-imessage/config.json).",
+  "error.auth": "BlueBubbles authentication failed.",
+  "error.network": "Could not reach BlueBubbles server.",
+  "error.timeout": "BlueBubbles request timed out.",
+  "error.oversized": "BlueBubbles response was too large.",
+  "error.unreadable": "Could not read BlueBubbles response.",
+  "error.send": "Message failed to send.",
+  "error.newChat": "Could not start conversation. Check the address or try SMS.",
+  "error.file": "Selected file could not be attached.",
+  "error.picker": "File picker is unavailable."
+}

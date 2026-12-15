@@ -1,0 +1,2504 @@
+import QtQuick
+import QtQuick.Layouts
+import QtQuick.Controls as Controls
+import Quickshell
+import Quickshell.Io
+import qs.Commons
+import qs.Commons as Commons
+import qs.Ui
+import "IMessage.js" as M
+
+// Recent iMessage conversations in the Omarchy bar: click to drop down the 10
+// latest threads, open any thread to read messages and inline images, reply,
+// and attach an image from disk or the Wayland clipboard. All BlueBubbles HTTP
+// calls run inside bridge.py with argv arrays so secrets never enter QML.
+Panel {
+  id: panel
+
+  moduleName: "8thlyr.imessage"
+  ipcTarget: "8thlyr.imessage"
+  manageIpc: false
+
+  implicitWidth: barButton.implicitWidth
+  implicitHeight: barButton.implicitHeight
+
+  // Material Design Icons in the bar's Nerd Font (monochrome, theme-tinted).
+  readonly property string idleGlyph: "󰍩"
+  readonly property string unreadGlyph: "󰭺"
+  readonly property string groupGlyph: "󰡉"
+  readonly property string refreshGlyph: "󰑐"
+  readonly property string backGlyph: "󰁍"
+  readonly property string attachGlyph: "󰡼"
+  readonly property string pasteGlyph: "󰆒"
+  readonly property string sendGlyph: "󰒊"
+  readonly property string closeGlyph: "󰅖"
+  readonly property string fileGlyph: "󰏢"
+  readonly property string imageGlyph: "󰋩"
+  readonly property string linkGlyph: "󰏌"
+  readonly property string renameGlyph: "󰏫"
+  readonly property string checkGlyph: "✓"
+  readonly property string bellGlyph: "󰂚"
+  readonly property string bellOffGlyph: "󰂛"
+  readonly property string composeGlyph: "󰤌"
+  readonly property string contactsGlyph: "󰛋"
+
+  readonly property string bridgePath: decodeURIComponent(String(Qt.resolvedUrl("bridge.py")).replace(/^file:\/\//, ""))
+  readonly property int chatLimit: 10
+  readonly property int messageLimit: 30
+  readonly property int refetchAfterMs: 5 * 1000
+  readonly property bool notificationsAllowed: panel.setting("notifications", true) !== false
+  readonly property int pollIntervalMs: Math.max(5, Number(panel.setting("pollIntervalSec", 15)) || 15) * 1000
+
+  readonly property color foreground: bar ? bar.foreground : Commons.Color.foreground
+  readonly property color accent: Commons.Color.accent
+  readonly property color dim: Qt.darker(foreground, 1.55)
+  readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
+  readonly property var dateLocale: Qt.locale(Commons.I18n.formatLocale)
+
+  property var chats: []
+  property var contacts: []
+  property int unreadCount: 0
+  property bool muted: false
+  property bool _mutedLoaded: false
+  property bool composeMode: false
+  property string composeService: "iMessage"
+  property var activeChat: null
+  property var serverMessages: []
+  property var pendingMessages: []
+  property var messages: []
+  property var messageCache: ({})
+  property var thumbPaths: ({})
+  property var thumbFailed: ({})
+  property var _activeSend: null
+  property int _postSendAttempts: 0
+  property bool _stickyBottom: true
+
+  property bool fetchingChats: false
+  property bool fetchingMessages: false
+  property bool sending: false
+  property bool filePicking: false
+  property bool importingContacts: false
+  property bool pasting: false
+  property bool renaming: false
+  property bool savingAlias: false
+
+  property var stagedFile: null
+  property double chatsFetchedAt: 0
+  property double nowMs: Date.now()
+  property string errorText: ""
+  property string noticeText: ""
+  property int cursor: 0
+  property bool cursorActive: false
+  // Used by omarchy agent look plugin to inspect states without editing QML.
+  property string previewState: ""
+  property string previewPhotoPath: ""
+
+  Commons.Translations {
+    id: strings
+    directory: Qt.resolvedUrl("i18n")
+  }
+
+  readonly property string barTooltip: {
+    if (panel.unreadCount <= 0)
+      return M.neutralize(strings.t("bar.tooltipEmpty"));
+    return M.neutralize(strings.tn("bar.tooltipCount", panel.unreadCount)
+      .arg(Commons.I18n.formatNumber(panel.unreadCount)));
+  }
+
+  readonly property string heroMeta: {
+    if (panel.unreadCount > 0) {
+      return strings.tn("hero.metaUnread", panel.unreadCount)
+        .arg(Commons.I18n.formatNumber(panel.unreadCount))
+        .arg(Commons.I18n.formatNumber(panel.chats.length));
+    }
+    return strings.tn("hero.meta", panel.chats.length)
+      .arg(Commons.I18n.formatNumber(panel.chats.length));
+  }
+
+  readonly property bool canSend: !panel.sending
+    && panel.activeChat !== null
+    && (String(composerField.text || "").trim() !== "" || panel.stagedFile !== null)
+
+  readonly property bool canSendNew: !panel.sending
+    && panel.composeMode
+    && String(composeToField.text || "").trim() !== ""
+    && (String(composeMsgField.text || "").trim() !== "" || panel.stagedFile !== null)
+
+  readonly property var composeSuggestions: panel.composeMode
+    ? M.filterSuggestions(composeToField.text, panel.chats, panel.contacts, 4)
+    : []
+
+  // --- error mapping -------------------------------------------------------
+
+  function errorMessage(code) {
+    var c = String(code || "network");
+    if (c === "config") return strings.t("error.config");
+    if (c === "auth") return strings.t("error.auth");
+    if (c === "timeout") return strings.t("error.timeout");
+    if (c === "oversized") return strings.t("error.oversized");
+    if (c === "unreadable") return strings.t("error.unreadable");
+    if (c === "file") return strings.t("error.file");
+    if (c === "picker") return strings.t("error.picker");
+    if (c === "newChat" || c === "args") return strings.t("error.newChat");
+    return strings.t("error.network");
+  }
+
+  function showNotice(text) {
+    panel.noticeText = String(text || "");
+    if (panel.noticeText !== "")
+      noticeTimer.restart();
+  }
+
+  // --- chat list fetching --------------------------------------------------
+
+  function refreshChats(force) {
+    if (panel.previewState !== "")
+      return;
+    if (panel.fetchingChats)
+      return;
+    if (!force && panel.chatsFetchedAt > 0 && (Date.now() - panel.chatsFetchedAt) < panel.refetchAfterMs)
+      return;
+    panel.fetchingChats = true;
+    panel.nowMs = Date.now();
+    chatsTimeout.restart();
+    var args = ["python3", panel.bridgePath, "chats", "--limit", String(panel.chatLimit)];
+    if (panel.notificationsAllowed && !panel.muted)
+      args.push("--notify");
+    if (panel.opened && panel.activeChat && panel.activeChat.guid)
+      args.push("--active-chat", String(panel.activeChat.guid));
+    chatsProcess.command = args;
+    chatsProcess.running = true;
+  }
+
+  function toggleMuted() {
+    if (muteProcess.running)
+      return;
+    var nextMuted = !panel.muted;
+    panel.muted = nextMuted;
+    panel._mutedLoaded = true;
+    muteProcess.command = ["python3", panel.bridgePath, "set-muted", nextMuted ? "true" : "false"];
+    muteProcess.running = true;
+  }
+
+  function applyChatsPayload(raw) {
+    panel.fetchingChats = false;
+    chatsTimeout.stop();
+    var parsed;
+    try {
+      parsed = M.parseChats(raw);
+    } catch (err) {
+      panel.errorText = String(err.message).indexOf("oversized") >= 0
+        ? strings.t("error.oversized")
+        : strings.t("error.unreadable");
+      return;
+    }
+    if (!parsed.ok) {
+      panel.errorText = panel.errorMessage(parsed.error);
+      return;
+    }
+    panel.errorText = "";
+    panel.chats = parsed.chats;
+    panel.unreadCount = parsed.unreadCount;
+    if (!panel._mutedLoaded && !muteProcess.running) {
+      panel.muted = parsed.muted === true;
+      panel._mutedLoaded = true;
+    }
+    panel.chatsFetchedAt = Date.now();
+    panel.nowMs = panel.chatsFetchedAt;
+    panel.cursor = Math.max(0, Math.min(panel.cursor, Math.max(0, parsed.chats.length - 1)));
+
+    // Keep activeChat title/subtitle fresh if a rename or new message arrived
+    if (panel.activeChat) {
+      for (var i = 0; i < parsed.chats.length; i++) {
+        if (parsed.chats[i].guid === panel.activeChat.guid) {
+          panel.activeChat = parsed.chats[i];
+          break;
+        }
+      }
+    }
+  }
+
+  function rebuildThreadMessages() {
+    if (!panel.activeChat || !panel.activeChat.guid) {
+      panel.messages = [];
+      return;
+    }
+    var merged = M.mergePendingMessages(
+      panel.serverMessages,
+      panel.pendingMessages,
+      panel.activeChat.guid,
+      Date.now()
+    );
+    panel.messages = merged.messages;
+    panel.pendingMessages = merged.pending;
+  }
+
+  // --- thread fetching & navigation ----------------------------------------
+
+  function openChat(chat) {
+    if (!chat || !chat.guid)
+      return;
+    panel.composeMode = false;
+    panel.activeChat = chat;
+    panel.renaming = false;
+    panel.errorText = "";
+    panel.noticeText = "";
+    panel.stagedFile = null;
+    composerField.text = "";
+
+    // Show cached messages immediately while fetching fresh ones
+    var cached = panel.messageCache[chat.guid];
+    panel.serverMessages = Array.isArray(cached) ? cached : [];
+    panel._stickyBottom = true;
+    panel.rebuildThreadMessages();
+    panel.scrollThreadToBottom();
+    panel.refreshMessages(true);
+    panel.fetchMissingThumbs();
+
+    Qt.callLater(function () {
+      composerField.forceActiveFocus();
+    });
+  }
+
+  function openChatByGuid(chatGuid) {
+    var guid = String(chatGuid || "").trim();
+    if (guid === "") {
+      panel.open();
+      return;
+    }
+    var found = null;
+    for (var i = 0; i < panel.chats.length; i++) {
+      if (panel.chats[i].guid === guid) {
+        found = panel.chats[i];
+        break;
+      }
+    }
+    if (!found) {
+      found = {
+        index: 0,
+        guid: guid,
+        title: "Messages",
+        subtitle: "",
+        handle: "",
+        isGroup: guid.indexOf(";+;") >= 0,
+        participantCount: 0,
+        lastText: "",
+        lastDateMs: 0,
+        lastFromMe: false,
+        unread: false
+      };
+      panel.refreshChats(true);
+    }
+    panel.open();
+    panel.openChat(found);
+  }
+
+  function startCompose() {
+    panel.activeChat = null;
+    panel.composeMode = true;
+    panel.composeService = "iMessage";
+    panel.renaming = false;
+    panel.errorText = "";
+    panel.noticeText = "";
+    panel.stagedFile = null;
+    composeToField.text = "";
+    composeMsgField.text = "";
+    if (!contactsProcess.running) {
+      contactsProcess.command = ["python3", panel.bridgePath, "contacts"];
+      contactsProcess.running = true;
+    }
+    Qt.callLater(function () {
+      composeToField.forceActiveFocus();
+    });
+  }
+
+  function applySuggestion(s) {
+    if (!s)
+      return;
+    var raw = String(composeToField.text || "");
+    if (s.kind === "chat" && s.chat && raw.indexOf(",") < 0 && raw.indexOf(";") < 0) {
+      panel.openChat(s.chat);
+      return;
+    }
+    var handle = String(s.handle || "");
+    if (handle === "")
+      return;
+    var lastSep = Math.max(raw.lastIndexOf(","), raw.lastIndexOf(";"));
+    if (lastSep >= 0)
+      composeToField.text = raw.slice(0, lastSep + 1) + " " + handle;
+    else
+      composeToField.text = handle;
+    Qt.callLater(function () {
+      composeMsgField.forceActiveFocus();
+    });
+  }
+
+  function sendNewChat() {
+    if (!panel.canSendNew)
+      return;
+    var toText = String(composeToField.text || "").trim();
+    var msgText = String(composeMsgField.text || "").trim();
+    var fileObj = panel.stagedFile;
+    var filePath = fileObj ? String(fileObj.path || "") : "";
+    if (toText === "" || (msgText === "" && filePath === ""))
+      return;
+
+    panel.sending = true;
+    panel.errorText = "";
+    panel.noticeText = "";
+    sendTimeout.restart();
+    newChatProcess.command = [
+      "python3",
+      panel.bridgePath,
+      "new-chat",
+      "--to",
+      toText,
+      "--text",
+      msgText,
+      "--file",
+      filePath,
+      "--service",
+      panel.composeService
+    ];
+    newChatProcess.running = true;
+  }
+
+  function backToInbox() {
+    panel.activeChat = null;
+    panel.composeMode = false;
+    panel.renaming = false;
+    panel.stagedFile = null;
+    panel.errorText = "";
+    panel.noticeText = "";
+    postSendRefreshTimer.stop();
+    messagesProcess.running = false;
+    thumbsProcess.running = false;
+    panel.fetchingMessages = false;
+    panel.refreshChats(true);
+    Qt.callLater(function () {
+      keys.forceActiveFocus();
+    });
+  }
+
+  function refreshMessages(scrollAfter) {
+    if (panel.previewState !== "")
+      return;
+    if (!panel.activeChat || !panel.activeChat.guid)
+      return;
+    if (panel.fetchingMessages)
+      return;
+    panel.fetchingMessages = true;
+    panel._pendingScrollBottom = !!scrollAfter;
+    messagesTimeout.restart();
+    messagesProcess.command = [
+      "python3",
+      panel.bridgePath,
+      "messages",
+      panel.activeChat.guid,
+      "--limit",
+      String(panel.messageLimit)
+    ];
+    messagesProcess.running = true;
+  }
+
+  property bool _pendingScrollBottom: false
+
+  function applyMessagesPayload(raw) {
+    panel.fetchingMessages = false;
+    messagesTimeout.stop();
+    var parsed;
+    try {
+      parsed = M.parseMessages(raw);
+    } catch (err) {
+      panel.errorText = String(err.message).indexOf("oversized") >= 0
+        ? strings.t("error.oversized")
+        : strings.t("error.unreadable");
+      return;
+    }
+    if (!parsed.ok) {
+      panel.errorText = panel.errorMessage(parsed.error);
+      return;
+    }
+    if (!panel.activeChat || parsed.chatGuid !== panel.activeChat.guid)
+      return;
+
+    var prevCount = panel.messages.length;
+    var prevLastGuid = prevCount > 0 ? panel.messages[prevCount - 1].guid : "";
+    var wasNearBottom = threadFlick
+      ? (threadFlick.contentY + threadFlick.height >= threadFlick.contentHeight - Style.space(60))
+      : true;
+
+    panel.errorText = "";
+    panel.serverMessages = parsed.messages;
+    var nextCache = {};
+    for (var k in panel.messageCache)
+      nextCache[k] = panel.messageCache[k];
+    nextCache[parsed.chatGuid] = parsed.messages;
+    panel.messageCache = nextCache;
+    panel.nowMs = Date.now();
+    panel.rebuildThreadMessages();
+    var newLastGuid = panel.messages.length > 0 ? panel.messages[panel.messages.length - 1].guid : "";
+
+    // Clear local unread state on this chat immediately
+    if (panel.activeChat.unread) {
+      var updated = [];
+      var unread = 0;
+      for (var i = 0; i < panel.chats.length; i++) {
+        var c = panel.chats[i];
+        if (c.guid === parsed.chatGuid) {
+          c = Object.assign({}, c, { unread: false });
+          panel.activeChat = c;
+        }
+        if (c.unread)
+          unread++;
+        updated.push(c);
+      }
+      panel.chats = updated;
+      panel.unreadCount = unread;
+    }
+
+    if (panel._pendingScrollBottom || (newLastGuid !== prevLastGuid && wasNearBottom)) {
+      panel._stickyBottom = true;
+      panel.scrollThreadToBottom();
+    } else {
+      panel._stickyBottom = wasNearBottom;
+    }
+    panel._pendingScrollBottom = false;
+    panel.fetchMissingThumbs();
+  }
+
+  function fetchMissingThumbs() {
+    if (panel.previewState !== "" || !panel.activeChat)
+      return;
+    var missing = M.collectMissingThumbGuids(panel.messages, panel.thumbPaths, panel.thumbFailed, 24);
+    if (missing.length === 0)
+      return;
+    if (thumbsProcess.running)
+      thumbsProcess.running = false;
+    thumbsProcess.command = ["python3", panel.bridgePath, "fetch-thumbs"].concat(missing);
+    thumbsProcess.running = true;
+  }
+
+  function handleThumbLine(line) {
+    var trimmed = String(line || "").trim();
+    if (trimmed === "")
+      return;
+    var item;
+    try {
+      item = JSON.parse(trimmed);
+    } catch (_e) {
+      return;
+    }
+    var guid = String(item.guid || "");
+    if (guid === "")
+      return;
+    if (item.ok && item.thumbPath) {
+      var nextPaths = Object.assign({}, panel.thumbPaths);
+      nextPaths[guid] = String(item.thumbPath);
+      panel.thumbPaths = nextPaths;
+    } else {
+      var nextFailed = Object.assign({}, panel.thumbFailed);
+      nextFailed[guid] = true;
+      panel.thumbFailed = nextFailed;
+    }
+  }
+
+  function scrollThreadToBottom() {
+    Qt.callLater(function () {
+      if (!threadFlick)
+        return;
+      var maxY = Math.max(0, threadFlick.contentHeight - threadFlick.height);
+      threadFlick.contentY = maxY;
+    });
+  }
+
+  // --- sending & attachments -----------------------------------------------
+
+  function sendMessage() {
+    if (!panel.canSend || !panel.activeChat)
+      return;
+    var text = String(composerField.text || "").trim();
+    var fileObj = panel.stagedFile;
+    var filePath = fileObj ? String(fileObj.path || "") : "";
+    if (text === "" && filePath === "")
+      return;
+
+    var now = Date.now();
+    var localId = "pending-" + now + "-" + Math.floor(Math.random() * 10000);
+    var pendingItem = {
+      localId: localId,
+      chatGuid: panel.activeChat.guid,
+      text: text,
+      filePath: filePath,
+      fileName: fileObj ? String(fileObj.name || "attachment") : "",
+      fileSize: fileObj ? (Number(fileObj.size) || 0) : 0,
+      isImage: fileObj ? (fileObj.isImage === true) : false,
+      sentAtMs: now,
+      dateMs: now,
+      confirmed: false,
+      serverGuids: []
+    };
+
+    // Optimistic insert: render immediately and clear the composer so sending feels instant.
+    panel._activeSend = {
+      localId: localId,
+      chatGuid: panel.activeChat.guid,
+      text: text,
+      stagedFile: fileObj
+    };
+    panel.pendingMessages = panel.pendingMessages.concat([pendingItem]);
+    composerField.text = "";
+    panel.stagedFile = null;
+    panel.nowMs = now;
+    panel.rebuildThreadMessages();
+    panel.scrollThreadToBottom();
+
+    panel.sending = true;
+    panel.errorText = "";
+    panel.noticeText = "";
+    sendTimeout.restart();
+    sendProcess.command = [
+      "python3",
+      panel.bridgePath,
+      "send",
+      panel.activeChat.guid,
+      "--text",
+      text,
+      "--file",
+      filePath
+    ];
+    sendProcess.running = true;
+  }
+
+  function removePending(localId) {
+    var next = [];
+    for (var i = 0; i < panel.pendingMessages.length; i++) {
+      if (panel.pendingMessages[i].localId !== localId)
+        next.push(panel.pendingMessages[i]);
+    }
+    panel.pendingMessages = next;
+    panel.rebuildThreadMessages();
+  }
+
+  function confirmPending(localId, guids, dateMs) {
+    var next = [];
+    for (var i = 0; i < panel.pendingMessages.length; i++) {
+      var item = panel.pendingMessages[i];
+      if (item.localId === localId) {
+        next.push(Object.assign({}, item, {
+          confirmed: true,
+          serverGuids: Array.isArray(guids) ? guids : [],
+          dateMs: dateMs > 0 ? dateMs : item.dateMs
+        }));
+      } else {
+        next.push(item);
+      }
+    }
+    panel.pendingMessages = next;
+    panel.rebuildThreadMessages();
+  }
+
+  function pickAttachment() {
+    if (panel.filePicking || panel.sending || (!panel.activeChat && !panel.composeMode))
+      return;
+    panel.filePicking = true;
+    panel.errorText = "";
+    pickProcess.command = ["python3", panel.bridgePath, "pick-file"];
+    pickProcess.running = true;
+  }
+
+  function pasteAttachment() {
+    if (panel.pasting || panel.sending || (!panel.activeChat && !panel.composeMode))
+      return;
+    panel.pasting = true;
+    panel.errorText = "";
+    pasteProcess.command = ["python3", panel.bridgePath, "paste-clipboard"];
+    pasteProcess.running = true;
+  }
+
+  function importContactsVcf() {
+    if (panel.importingContacts || panel.filePicking || panel.sending)
+      return;
+    panel.importingContacts = true;
+    panel.filePicking = true;
+    panel.errorText = "";
+    importVcfProcess.command = ["python3", panel.bridgePath, "pick-vcard", "--push-to-server"];
+    importVcfProcess.running = true;
+  }
+
+  function openAttachment(att) {
+    if (!att || !att.guid || openAttProcess.running)
+      return;
+    openAttProcess.command = [
+      "python3",
+      panel.bridgePath,
+      "open-attachment",
+      att.guid,
+      "--name",
+      att.name || "attachment"
+    ];
+    openAttProcess.running = true;
+  }
+
+  function openUrl(url) {
+    var target = String(url || "").trim();
+    if (!M.isSafeHttpUrl(target))
+      return;
+    if (openUrlProcess.running)
+      openUrlProcess.running = false;
+    openUrlProcess.command = ["xdg-open", target];
+    openUrlProcess.running = true;
+  }
+
+  // --- inline contact rename (1:1 chats) -----------------------------------
+
+  function startRename() {
+    if (!panel.activeChat || panel.activeChat.isGroup || !panel.activeChat.handle)
+      return;
+    panel.renaming = true;
+    renameField.text = panel.activeChat.subtitle !== "" ? panel.activeChat.title : "";
+    Qt.callLater(function () {
+      renameField.forceActiveFocus();
+      renameField.selectAll();
+    });
+  }
+
+  function saveAlias() {
+    if (!panel.activeChat || !panel.activeChat.handle || panel.savingAlias)
+      return;
+    panel.savingAlias = true;
+    aliasProcess.command = [
+      "python3",
+      panel.bridgePath,
+      "set-alias",
+      panel.activeChat.handle,
+      String(renameField.text || "").trim()
+    ];
+    aliasProcess.running = true;
+  }
+
+  // --- keyboard cursor for inbox -------------------------------------------
+
+  function moveCursor(delta) {
+    if (panel.activeChat || panel.chats.length === 0)
+      return;
+    if (!panel.cursorActive) {
+      panel.cursorActive = true;
+      return;
+    }
+    panel.cursor = Math.max(0, Math.min(panel.chats.length - 1, panel.cursor + delta));
+    panel.scrollInboxCursorIntoView();
+  }
+
+  function scrollInboxCursorIntoView() {
+    Qt.callLater(function () {
+      if (!inboxFlick || panel.cursor < 0 || panel.cursor >= chatRepeater.count)
+        return;
+      var row = chatRepeater.itemAt(panel.cursor);
+      if (!row)
+        return;
+      var margin = Style.space(6);
+      var top = row.mapToItem(inboxFlick.contentItem, 0, 0).y;
+      var bottom = top + row.height;
+      var maxY = Math.max(0, inboxFlick.contentHeight - inboxFlick.height);
+      if (top < inboxFlick.contentY + margin)
+        inboxFlick.contentY = Math.max(0, top - margin);
+      else if (bottom > inboxFlick.contentY + inboxFlick.height - margin)
+        inboxFlick.contentY = Math.min(maxY, bottom + margin - inboxFlick.height);
+    });
+  }
+
+  // --- panel lifecycle -----------------------------------------------------
+
+  onOpenedChanged: {
+    if (panel.opened)
+      panel.onOpen();
+  }
+
+  function onOpen() {
+    panel.nowMs = Date.now();
+    if (panel.composeMode) {
+      Qt.callLater(function () {
+        composeToField.forceActiveFocus();
+      });
+    } else if (panel.activeChat) {
+      panel.refreshMessages(false);
+      Qt.callLater(function () {
+        composerField.forceActiveFocus();
+      });
+    } else {
+      panel.cursorActive = false;
+      panel.cursor = 0;
+      if (inboxFlick)
+        inboxFlick.contentY = 0;
+      panel.refreshChats(false);
+      Qt.callLater(function () {
+        keys.forceActiveFocus();
+      });
+    }
+  }
+
+  onPreviewStateChanged: applyPreviewState()
+
+  function applyPreviewState() {
+    if (panel.previewState === "") {
+      panel.composeMode = false;
+      panel.activeChat = null;
+      panel.stagedFile = null;
+      panel.refreshChats(true);
+      return;
+    }
+    chatsProcess.running = false;
+    messagesProcess.running = false;
+    thumbsProcess.running = false;
+    panel.fetchingChats = false;
+    panel.fetchingMessages = false;
+    chatsTimeout.stop();
+    messagesTimeout.stop();
+    if (panel.previewState === "bar")
+      return;
+    var now = Date.now();
+    var demoChats = [
+      { index: 0, guid: "demo-1", title: "Home Lab", subtitle: "4 people", handle: "", isGroup: true, participantCount: 4, lastText: "Fresh desk setup before the morning coffee", lastDateMs: now - 120000, lastFromMe: false, unread: true },
+      { index: 1, guid: "demo-2", title: "Mom", subtitle: "(312) 555-0142", handle: "+13125550142", isGroup: false, participantCount: 1, lastText: "Are we still on for Sunday dinner at 6?", lastDateMs: now - 900000, lastFromMe: false, unread: true },
+      { index: 2, guid: "demo-3", title: "Weekend Crew", subtitle: "5 people", handle: "", isGroup: true, participantCount: 5, lastText: "Tee time moved to 8:20 AM", lastDateMs: now - 3600000, lastFromMe: true, unread: false },
+      { index: 3, guid: "demo-4", title: "Bike Shop", subtitle: "(312) 555-0188", handle: "+13125550188", isGroup: false, participantCount: 1, lastText: "Wheel true is done, ready for pickup anytime", lastDateMs: now - 7200000, lastFromMe: false, unread: false },
+      { index: 4, guid: "demo-5", title: "Climbing", subtitle: "3 people", handle: "", isGroup: true, participantCount: 3, lastText: "New boulders are up on the main wall", lastDateMs: now - 14400000, lastFromMe: false, unread: false },
+      { index: 5, guid: "demo-6", title: "Dad", subtitle: "(312) 555-0119", handle: "+13125550119", isGroup: false, participantCount: 1, lastText: "Got the package, thanks!", lastDateMs: now - 86400000, lastFromMe: false, unread: false },
+      { index: 6, guid: "demo-7", title: "Trivia Night", subtitle: "6 people", handle: "", isGroup: true, participantCount: 6, lastText: "[Image]", lastDateMs: now - 92000000, lastFromMe: false, unread: false },
+      { index: 7, guid: "demo-8", title: "Studio", subtitle: "(312) 555-0174", handle: "+13125550174", isGroup: false, participantCount: 1, lastText: "Pushed the latest build to staging", lastDateMs: now - 172800000, lastFromMe: true, unread: false },
+      { index: 8, guid: "demo-9", title: "Book Club", subtitle: "4 people", handle: "", isGroup: true, participantCount: 4, lastText: "Next chapter discussion is Thursday", lastDateMs: now - 259200000, lastFromMe: false, unread: false },
+      { index: 9, guid: "demo-10", title: "(312) 555-0193", subtitle: "", handle: "+13125550193", isGroup: false, participantCount: 1, lastText: "Sounds good, see you then", lastDateMs: now - 345600000, lastFromMe: false, unread: false }
+    ];
+    panel.chats = demoChats;
+    panel.contacts = [
+      { handle: "+13125550142", name: "Mom", displayHandle: "(312) 555-0142" },
+      { handle: "+13125550119", name: "Dad", displayHandle: "(312) 555-0119" },
+      { handle: "+13125550188", name: "Bike Shop", displayHandle: "(312) 555-0188" }
+    ];
+    panel.unreadCount = 2;
+    panel.nowMs = now;
+    panel.errorText = "";
+    panel.noticeText = "";
+
+    if (panel.previewState === "thread") {
+      panel.composeMode = false;
+      panel.activeChat = demoChats[0];
+      panel.stagedFile = null;
+      var photoAtt = panel.previewPhotoPath !== ""
+        ? [{ guid: "demo-att-1", name: "desk-coffee.png", mimeType: "image/png", totalBytes: 245760, isImage: true, thumbPath: panel.previewPhotoPath }]
+        : [];
+      panel.serverMessages = [
+        { guid: "m1", text: "Finally got iMessage running natively in the Omarchy bar", isFromMe: true, dateMs: now - 1800000, senderName: "", attachments: [], reactions: ["Liked"] },
+        { guid: "m2", text: "Wait with zero Mac mini on the desk?", isFromMe: false, dateMs: now - 1650000, senderName: "Noah", attachments: [], reactions: [] },
+        { guid: "m3", text: "https://github.com/8thlyr/imessage-box", isFromMe: true, dateMs: now - 1500000, senderName: "", attachments: [], reactions: [] },
+        { guid: "m4", text: "Fresh desk setup before the morning coffee", isFromMe: false, dateMs: now - 120000, senderName: "Sam", attachments: photoAtt, reactions: [] }
+      ];
+      panel.rebuildThreadMessages();
+      panel.open();
+      panel.scrollThreadToBottom();
+    } else if (panel.previewState === "compose") {
+      panel.activeChat = null;
+      panel.composeMode = true;
+      panel.composeService = "iMessage";
+      composeToField.text = "Mom";
+      composeMsgField.text = "See you Sunday at 6!";
+      panel.stagedFile = panel.previewPhotoPath !== ""
+        ? { path: panel.previewPhotoPath, name: "desk-coffee.png", size: 245760, isImage: true }
+        : null;
+      panel.open();
+    } else if (panel.previewState === "inbox") {
+      panel.composeMode = false;
+      panel.activeChat = null;
+      panel.stagedFile = null;
+      panel.open();
+    }
+  }
+
+  Component.onCompleted: {
+    if (panel.previewState !== "")
+      panel.applyPreviewState();
+    else
+      panel.refreshChats(true);
+  }
+
+  // --- IPC -----------------------------------------------------------------
+
+  IpcHandler {
+    target: panel.ipcTarget
+
+    function open(): void { panel.open(); }
+    function close(): void { panel.close(); }
+    function show(): void { panel.open(); }
+    function hide(): void { panel.close(); }
+    function toggle(): void { panel.toggle(); }
+    function unread(): string { return String(panel.unreadCount); }
+    function openChat(chatGuid: string): string {
+      panel.openChatByGuid(chatGuid);
+      return "ok";
+    }
+    function compose(): string {
+      panel.open();
+      panel.startCompose();
+      return "ok";
+    }
+    function preview(mode: string, photoPath: string): string {
+      panel.previewPhotoPath = String(photoPath || "");
+      panel.previewState = String(mode || "");
+      return "ok";
+    }
+    function refresh(): string {
+      panel.refreshChats(true);
+      if (panel.activeChat)
+        panel.refreshMessages(false);
+      return "ok";
+    }
+  }
+
+  // --- timers --------------------------------------------------------------
+
+  // Background poll every 15s (configurable) for desktop notifications & unread badge.
+  Timer {
+    interval: panel.pollIntervalMs
+    running: panel.previewState === ""
+    repeat: true
+    onTriggered: panel.refreshChats(true)
+  }
+
+  // Faster thread poll (5s) only while the user is actively viewing a conversation.
+  Timer {
+    interval: 5 * 1000
+    running: panel.previewState === "" && panel.opened && panel.activeChat !== null && !panel.sending
+    repeat: true
+    onTriggered: panel.refreshMessages(false)
+  }
+
+  // Follow-up sync after sending so slower group-chat chat.db writes reconcile fast.
+  Timer {
+    id: postSendRefreshTimer
+    interval: 1500
+    onTriggered: {
+      if (!panel.activeChat || panel.previewState !== "")
+        return;
+      panel.refreshMessages(false);
+      panel._postSendAttempts++;
+      if (panel._postSendAttempts < 2 && panel.pendingMessages.length > 0) {
+        interval = 2500;
+        restart();
+      } else {
+        interval = 1500;
+      }
+    }
+  }
+
+  Timer {
+    id: noticeTimer
+    interval: 3500
+    onTriggered: panel.noticeText = ""
+  }
+
+  Timer {
+    id: chatsTimeout
+    interval: 20 * 1000
+    onTriggered: {
+      if (!panel.fetchingChats)
+        return;
+      panel.fetchingChats = false;
+      chatsProcess.running = false;
+      panel.errorText = strings.t("error.timeout");
+    }
+  }
+
+  Timer {
+    id: messagesTimeout
+    interval: 25 * 1000
+    onTriggered: {
+      if (!panel.fetchingMessages)
+        return;
+      panel.fetchingMessages = false;
+      messagesProcess.running = false;
+      panel.errorText = strings.t("error.timeout");
+    }
+  }
+
+  Timer {
+    id: sendTimeout
+    interval: 65 * 1000
+    onTriggered: {
+      if (!panel.sending)
+        return;
+      panel.sending = false;
+      sendProcess.running = false;
+      newChatProcess.running = false;
+      var active = panel._activeSend;
+      panel._activeSend = null;
+      if (active) {
+        panel.removePending(active.localId);
+        if (String(composerField.text || "") === "" && active.text)
+          composerField.text = active.text;
+        if (panel.stagedFile === null && active.stagedFile)
+          panel.stagedFile = active.stagedFile;
+      }
+      panel.errorText = strings.t("error.timeout");
+    }
+  }
+
+  // --- processes -----------------------------------------------------------
+
+  Process {
+    id: chatsProcess
+    stdout: StdioCollector { id: chatsOut; waitForEnd: true }
+    stderr: StdioCollector { waitForEnd: true }
+    onExited: function (exitCode) {
+      if (!panel.fetchingChats)
+        return;
+      if (chatsOut.text && chatsOut.text.trim() !== "") {
+        panel.applyChatsPayload(chatsOut.text);
+      } else {
+        panel.fetchingChats = false;
+        chatsTimeout.stop();
+        panel.errorText = exitCode === 124 ? strings.t("error.timeout") : strings.t("error.network");
+      }
+    }
+  }
+
+  Process {
+    id: messagesProcess
+    stdout: StdioCollector { id: messagesOut; waitForEnd: true }
+    stderr: StdioCollector { waitForEnd: true }
+    onExited: function (exitCode) {
+      if (!panel.fetchingMessages)
+        return;
+      if (messagesOut.text && messagesOut.text.trim() !== "") {
+        panel.applyMessagesPayload(messagesOut.text);
+      } else {
+        panel.fetchingMessages = false;
+        messagesTimeout.stop();
+        panel.errorText = exitCode === 124 ? strings.t("error.timeout") : strings.t("error.network");
+      }
+    }
+  }
+
+  Process {
+    id: thumbsProcess
+    stdout: SplitParser {
+      onRead: function (line) {
+        panel.handleThumbLine(line);
+      }
+    }
+    stderr: StdioCollector { waitForEnd: true }
+  }
+
+  Process {
+    id: sendProcess
+    stdout: StdioCollector { id: sendOut; waitForEnd: true }
+    stderr: StdioCollector { waitForEnd: true }
+    onExited: function (exitCode) {
+      panel.sending = false;
+      sendTimeout.stop();
+      var active = panel._activeSend;
+      panel._activeSend = null;
+      var ok = false;
+      var errCode = "send";
+      var guids = [];
+      var dateMs = 0;
+      try {
+        var parsed = M.parseJson(sendOut.text);
+        ok = parsed.ok === true;
+        if (ok) {
+          guids = Array.isArray(parsed.guids) ? parsed.guids : [];
+          dateMs = Number(parsed.dateMs) || 0;
+        } else if (parsed.error) {
+          errCode = parsed.error;
+        }
+      } catch (_e) {
+        ok = false;
+      }
+      if (exitCode === 0 && ok) {
+        if (active)
+          panel.confirmPending(active.localId, guids, dateMs);
+        panel.errorText = "";
+        panel.chatsFetchedAt = 0;
+        panel.refreshMessages(true);
+        panel._postSendAttempts = 0;
+        postSendRefreshTimer.interval = 1500;
+        postSendRefreshTimer.restart();
+        Qt.callLater(function () {
+          composerField.forceActiveFocus();
+        });
+      } else {
+        if (active) {
+          panel.removePending(active.localId);
+          if (String(composerField.text || "") === "" && active.text)
+            composerField.text = active.text;
+          if (panel.stagedFile === null && active.stagedFile)
+            panel.stagedFile = active.stagedFile;
+        }
+        panel.errorText = errCode === "send" ? strings.t("error.send") : panel.errorMessage(errCode);
+      }
+    }
+  }
+
+  Process {
+    id: muteProcess
+    stdout: StdioCollector { waitForEnd: true }
+    stderr: StdioCollector { waitForEnd: true }
+  }
+
+  Process {
+    id: contactsProcess
+    stdout: StdioCollector { id: contactsOut; waitForEnd: true }
+    stderr: StdioCollector { waitForEnd: true }
+    onExited: function (exitCode) {
+      if (exitCode !== 0)
+        return;
+      try {
+        panel.contacts = M.parseContacts(contactsOut.text);
+      } catch (_e) {}
+    }
+  }
+
+  Process {
+    id: newChatProcess
+    stdout: StdioCollector { id: newChatOut; waitForEnd: true }
+    stderr: StdioCollector { waitForEnd: true }
+    onExited: function (exitCode) {
+      panel.sending = false;
+      sendTimeout.stop();
+      var parsed = null;
+      try {
+        parsed = M.parseJson(newChatOut.text);
+      } catch (_e) {
+        parsed = null;
+      }
+      if (exitCode === 0 && parsed && parsed.ok && parsed.chat && parsed.chat.guid) {
+        composeToField.text = "";
+        composeMsgField.text = "";
+        panel.stagedFile = null;
+        panel.composeMode = false;
+        panel.errorText = "";
+        panel.chatsFetchedAt = 0;
+        panel.refreshChats(true);
+        panel.openChat(parsed.chat);
+      } else {
+        var code = parsed && parsed.error ? parsed.error : "newChat";
+        panel.errorText = panel.errorMessage(code);
+      }
+    }
+  }
+
+  Process {
+    id: importVcfProcess
+    stdout: StdioCollector { id: importVcfOut; waitForEnd: true }
+    stderr: StdioCollector { waitForEnd: true }
+    onExited: function (exitCode) {
+      panel.importingContacts = false;
+      panel.filePicking = false;
+      try {
+        var parsed = M.parseJson(importVcfOut.text);
+        if (exitCode === 0 && parsed.ok) {
+          var n = Math.max(0, Number(parsed.contactsParsed) || 0);
+          panel.errorText = "";
+          panel.showNotice(strings.tn("status.importedContacts", n).arg(Commons.I18n.formatNumber(n)));
+          panel.refreshChats(true);
+          if (!contactsProcess.running) {
+            contactsProcess.command = ["python3", panel.bridgePath, "contacts"];
+            contactsProcess.running = true;
+          }
+        } else if (!parsed.cancelled && parsed.error) {
+          panel.errorText = panel.errorMessage(parsed.error);
+        }
+      } catch (_e) {
+        if (exitCode !== 0)
+          panel.errorText = strings.t("error.file");
+      }
+      Qt.callLater(function () {
+        if (panel.opened && panel.composeMode)
+          composeToField.forceActiveFocus();
+      });
+    }
+  }
+
+  Process {
+    id: pickProcess
+    stdout: StdioCollector { id: pickOut; waitForEnd: true }
+    stderr: StdioCollector { waitForEnd: true }
+    onExited: function (_exitCode) {
+      panel.filePicking = false;
+      try {
+        var parsed = M.parseJson(pickOut.text);
+        if (parsed.ok && parsed.path) {
+          panel.stagedFile = {
+            path: String(parsed.path),
+            name: String(parsed.name || "attachment"),
+            size: Number(parsed.size) || 0,
+            isImage: parsed.isImage === true
+          };
+          panel.errorText = "";
+        } else if (!parsed.cancelled && parsed.error) {
+          panel.errorText = panel.errorMessage(parsed.error);
+        }
+      } catch (_e) {
+        // Cancelled or empty
+      }
+      Qt.callLater(function () {
+        if (panel.opened && panel.composeMode)
+          composeMsgField.forceActiveFocus();
+        else if (panel.opened && panel.activeChat)
+          composerField.forceActiveFocus();
+      });
+    }
+  }
+
+  Process {
+    id: pasteProcess
+    stdout: StdioCollector { id: pasteOut; waitForEnd: true }
+    stderr: StdioCollector { waitForEnd: true }
+    onExited: function (_exitCode) {
+      panel.pasting = false;
+      try {
+        var parsed = M.parseJson(pasteOut.text);
+        if (parsed.ok && parsed.path) {
+          panel.stagedFile = {
+            path: String(parsed.path),
+            name: String(parsed.name || "clipboard.png"),
+            size: Number(parsed.size) || 0,
+            isImage: parsed.isImage === true
+          };
+          panel.errorText = "";
+        } else if (parsed.reason === "no-image") {
+          panel.showNotice(strings.t("status.noClipboardImage"));
+        } else if (parsed.error) {
+          panel.errorText = panel.errorMessage(parsed.error);
+        }
+      } catch (_e) {
+        panel.showNotice(strings.t("status.noClipboardImage"));
+      }
+      Qt.callLater(function () {
+        if (panel.opened && panel.composeMode)
+          composeMsgField.forceActiveFocus();
+        else if (panel.opened && panel.activeChat)
+          composerField.forceActiveFocus();
+      });
+    }
+  }
+
+  Process {
+    id: openAttProcess
+    stdout: StdioCollector { id: openAttOut; waitForEnd: true }
+    stderr: StdioCollector { waitForEnd: true }
+    onExited: function (exitCode) {
+      if (exitCode !== 0)
+        return;
+      try {
+        var parsed = M.parseJson(openAttOut.text);
+        if (parsed.ok && parsed.path) {
+          xdgOpenProcess.command = ["xdg-open", String(parsed.path)];
+          xdgOpenProcess.running = true;
+        }
+      } catch (_e) {}
+    }
+  }
+
+  Process {
+    id: xdgOpenProcess
+  }
+
+  Process {
+    id: openUrlProcess
+  }
+
+  Process {
+    id: aliasProcess
+    stdout: StdioCollector { id: aliasOut; waitForEnd: true }
+    stderr: StdioCollector { waitForEnd: true }
+    onExited: function (exitCode) {
+      panel.savingAlias = false;
+      panel.renaming = false;
+      if (exitCode === 0) {
+        panel.refreshChats(true);
+        panel.refreshMessages(false);
+      }
+      Qt.callLater(function () {
+        if (panel.opened && panel.activeChat)
+          composerField.forceActiveFocus();
+      });
+    }
+  }
+
+  // --- bar icon ------------------------------------------------------------
+
+  BarIconButton {
+    id: barButton
+
+    anchors.fill: parent
+    bar: panel.bar
+    text: panel.unreadCount > 0 ? panel.unreadGlyph : panel.idleGlyph
+    labelText: panel.unreadCount > 0 ? Commons.I18n.formatNumber(panel.unreadCount) : ""
+    active: panel.unreadCount > 0
+    tooltipText: panel.barTooltip
+    onPressed: function (mouseButton) {
+      if (mouseButton === Qt.RightButton)
+        panel.refreshChats(true);
+      else
+        panel.toggle();
+    }
+  }
+
+  // --- dropdown panel ------------------------------------------------------
+
+  KeyboardPanel {
+    id: popout
+
+    anchorItem: barButton
+    owner: panel
+    bar: panel.bar
+    open: panel.opened
+    yielding: panel.filePicking
+    focusTarget: panel.composeMode ? composeToField : (panel.activeChat ? composerField : keys)
+    contentWidth: popout.fittedContentWidth(Style.space(420))
+    contentHeight: popout.fittedContentHeight(body.implicitHeight, Style.space(580))
+
+    PanelKeyCatcher {
+      id: keys
+
+      anchors.fill: parent
+      focus: true
+      blocked: composerField.activeFocus || renameField.activeFocus || composeToField.activeFocus || composeMsgField.activeFocus
+      onCloseRequested: {
+        if (panel.composeMode || panel.activeChat)
+          panel.backToInbox();
+        else
+          panel.close();
+      }
+      onTabRequested: function (direction) {
+        panel.switchPanel(direction);
+      }
+      onMoveRequested: function (dx, dy) {
+        if (!panel.composeMode && !panel.activeChat && dy !== 0)
+          panel.moveCursor(dy);
+      }
+      onActivateRequested: {
+        if (!panel.composeMode && !panel.activeChat && panel.cursorActive && panel.cursor >= 0 && panel.cursor < panel.chats.length)
+          panel.openChat(panel.chats[panel.cursor]);
+      }
+      onTextKey: function (text) {
+        if (text === "n" && !panel.composeMode && !panel.activeChat) {
+          panel.startCompose();
+        } else if (text === "r") {
+          if (panel.activeChat)
+            panel.refreshMessages(false);
+          else if (!panel.composeMode)
+            panel.refreshChats(true);
+        }
+      }
+
+      Column {
+        id: body
+
+        width: parent.width
+        spacing: Style.space(10)
+
+        // ==================== INBOX VIEW ====================
+        Column {
+          id: inboxView
+
+          visible: !panel.composeMode && panel.activeChat === null
+          width: parent.width
+          spacing: Style.space(10)
+
+          PanelHero {
+            width: parent.width
+            title: strings.t("hero.title")
+            meta: panel.heroMeta
+            foreground: panel.foreground
+            fontFamily: panel.fontFamily
+
+            iconComponent: Component {
+              Text {
+                text: panel.unreadCount > 0 ? panel.unreadGlyph : panel.idleGlyph
+                textFormat: Text.PlainText
+                color: panel.unreadCount > 0 ? panel.accent : panel.foreground
+                font.family: panel.fontFamily
+                font.pixelSize: Style.font.display
+              }
+            }
+
+            trailingControl: Component {
+              Row {
+                spacing: Style.space(4)
+
+                PanelActionButton {
+                  iconText: panel.composeGlyph
+                  tooltipText: M.neutralize(strings.t("action.newMessage"))
+                  foreground: panel.foreground
+                  fontFamily: panel.fontFamily
+                  onClicked: panel.startCompose()
+                }
+
+                PanelActionButton {
+                  visible: panel.notificationsAllowed
+                  iconText: panel.muted ? panel.bellOffGlyph : panel.bellGlyph
+                  tooltipText: M.neutralize(panel.muted ? strings.t("action.unmute") : strings.t("action.mute"))
+                  foreground: panel.muted ? panel.dim : panel.foreground
+                  fontFamily: panel.fontFamily
+                  onClicked: panel.toggleMuted()
+                }
+
+                PanelActionButton {
+                  iconText: panel.refreshGlyph
+                  tooltipText: M.neutralize(strings.t("action.refresh"))
+                  foreground: panel.foreground
+                  fontFamily: panel.fontFamily
+                  enabled: !panel.fetchingChats
+                  onClicked: panel.refreshChats(true)
+                }
+              }
+            }
+          }
+
+          Text {
+            width: parent.width
+            visible: panel.errorText !== ""
+            text: panel.errorText
+            textFormat: Text.PlainText
+            color: Commons.Color.urgent
+            font.family: panel.fontFamily
+            font.pixelSize: Style.font.caption
+            wrapMode: Text.WordWrap
+          }
+
+          Text {
+            width: parent.width
+            visible: panel.chats.length === 0
+            text: panel.fetchingChats ? strings.t("empty.loading") : strings.t("empty.none")
+            textFormat: Text.PlainText
+            color: panel.dim
+            font.family: panel.fontFamily
+            font.pixelSize: Style.font.body
+            wrapMode: Text.WordWrap
+          }
+
+          Flickable {
+            id: inboxFlick
+
+            visible: panel.chats.length > 0
+            width: parent.width
+            height: Math.min(contentHeight, Style.space(486))
+            contentWidth: width
+            contentHeight: chatListColumn.implicitHeight
+            clip: true
+            boundsBehavior: Flickable.StopAtBounds
+            flickableDirection: Flickable.VerticalFlick
+            interactive: contentHeight > height
+            maximumFlickVelocity: 6000
+            flickDeceleration: 2500
+            Controls.ScrollBar.vertical: Controls.ScrollBar {
+              policy: Controls.ScrollBar.AsNeeded
+            }
+
+            WheelHandler {
+              acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+              target: null
+              onWheel: function (event) {
+                var isMouse = event.device && event.device.type === PointerDevice.Mouse;
+                var delta = isMouse
+                  ? (event.angleDelta.y / 120) * Style.space(100)
+                  : (event.pixelDelta.y !== 0
+                    ? event.pixelDelta.y * 2.0
+                    : (event.angleDelta.y / 120) * Style.space(100));
+                if (delta === 0) { event.accepted = false; return; }
+                var maxY = Math.max(0, inboxFlick.contentHeight - inboxFlick.height);
+                inboxFlick.contentY = Math.max(0, Math.min(maxY, inboxFlick.contentY - delta));
+                event.accepted = true;
+              }
+            }
+
+            Column {
+              id: chatListColumn
+
+              width: inboxFlick.width
+              spacing: Style.space(4)
+
+              Repeater {
+                id: chatRepeater
+                model: panel.chats
+
+                ChatRow {
+                  required property var modelData
+                  width: chatListColumn.width
+                  chat: modelData
+                }
+              }
+            }
+          }
+        }
+
+        // ==================== COMPOSE VIEW ====================
+        Column {
+          id: composeView
+
+          visible: panel.composeMode
+          width: parent.width
+          spacing: Style.space(10)
+
+          RowLayout {
+            width: parent.width
+            spacing: Style.space(8)
+
+            PanelActionButton {
+              iconText: panel.backGlyph
+              tooltipText: M.neutralize(strings.t("action.back"))
+              foreground: panel.foreground
+              fontFamily: panel.fontFamily
+              onClicked: panel.backToInbox()
+            }
+
+            Text {
+              Layout.fillWidth: true
+              text: strings.t("compose.title")
+              textFormat: Text.PlainText
+              color: panel.foreground
+              font.family: panel.fontFamily
+              font.pixelSize: Style.font.title
+              font.bold: true
+            }
+
+            PanelActionButton {
+              iconText: panel.contactsGlyph
+              tooltipText: M.neutralize(strings.t("action.importContacts"))
+              foreground: panel.foreground
+              fontFamily: panel.fontFamily
+              enabled: !panel.importingContacts && !panel.filePicking && !panel.sending
+              onClicked: panel.importContactsVcf()
+            }
+
+            Button {
+              text: panel.composeService
+              tooltipText: M.neutralize(strings.t("action.switchService"))
+              foreground: panel.foreground
+              accent: panel.accent
+              fontFamily: panel.fontFamily
+              fontSize: Style.font.caption
+              bordered: true
+              onClicked: panel.composeService = panel.composeService === "iMessage" ? "SMS" : "iMessage"
+            }
+          }
+
+          TextField {
+            id: composeToField
+
+            width: parent.width
+            placeholderText: strings.t("compose.toPlaceholder")
+            foreground: panel.foreground
+            accent: panel.accent
+            enabled: !panel.sending
+            hasCursor: activeFocus
+            onAccepted: composeMsgField.forceActiveFocus()
+            Keys.onEscapePressed: function (event) {
+              panel.backToInbox();
+              event.accepted = true;
+            }
+          }
+
+          Text {
+            visible: panel.composeSuggestions.length === 0
+            width: parent.width
+            text: strings.t("compose.hint")
+            textFormat: Text.PlainText
+            color: panel.dim
+            font.family: panel.fontFamily
+            font.pixelSize: Style.font.caption
+          }
+
+          Column {
+            visible: panel.composeSuggestions.length > 0
+            width: parent.width
+            spacing: Style.space(4)
+
+            Repeater {
+              model: panel.composeSuggestions
+
+              CursorSurface {
+                id: sugRow
+
+                required property var modelData
+                width: parent.width
+                foreground: panel.foreground
+                implicitHeight: sugContent.implicitHeight + Style.space(10)
+
+                MouseArea {
+                  anchors.fill: parent
+                  hoverEnabled: true
+                  cursorShape: Qt.PointingHandCursor
+                  onEntered: sugRow.hasCursor = true
+                  onExited: sugRow.hasCursor = false
+                  onClicked: panel.applySuggestion(sugRow.modelData)
+                }
+
+                RowLayout {
+                  id: sugContent
+
+                  anchors.left: parent.left
+                  anchors.right: parent.right
+                  anchors.verticalCenter: parent.verticalCenter
+                  anchors.leftMargin: Style.space(8)
+                  anchors.rightMargin: Style.space(8)
+                  spacing: Style.space(8)
+
+                  Text {
+                    Layout.fillWidth: true
+                    text: String(sugRow.modelData.title || "")
+                    textFormat: Text.PlainText
+                    color: panel.foreground
+                    font.family: panel.fontFamily
+                    font.pixelSize: Style.font.body
+                    elide: Text.ElideRight
+                  }
+
+                  Text {
+                    visible: String(sugRow.modelData.subtitle || "") !== ""
+                    text: String(sugRow.modelData.subtitle || "")
+                    textFormat: Text.PlainText
+                    color: panel.dim
+                    font.family: panel.fontFamily
+                    font.pixelSize: Style.font.caption
+                  }
+                }
+              }
+            }
+          }
+
+          Text {
+            width: parent.width
+            visible: panel.errorText !== ""
+            text: panel.errorText
+            textFormat: Text.PlainText
+            color: Commons.Color.urgent
+            font.family: panel.fontFamily
+            font.pixelSize: Style.font.caption
+            wrapMode: Text.WordWrap
+          }
+
+          Text {
+            width: parent.width
+            visible: panel.noticeText !== "" && panel.errorText === ""
+            text: panel.noticeText
+            textFormat: Text.PlainText
+            color: panel.dim
+            font.family: panel.fontFamily
+            font.pixelSize: Style.font.caption
+            wrapMode: Text.WordWrap
+          }
+
+          BorderSurface {
+            visible: panel.stagedFile !== null
+            width: parent.width
+            implicitHeight: composeStagedRow.implicitHeight + Style.space(10)
+            radius: Style.cornerRadius
+            color: Qt.rgba(panel.foreground.r, panel.foreground.g, panel.foreground.b, 0.06)
+            borderSpec: Border.controlSpec("normal", panel.foreground, panel.accent)
+
+            RowLayout {
+              id: composeStagedRow
+
+              anchors.left: parent.left
+              anchors.right: parent.right
+              anchors.verticalCenter: parent.verticalCenter
+              anchors.leftMargin: Style.space(8)
+              anchors.rightMargin: Style.space(6)
+              spacing: Style.space(8)
+
+              Image {
+                visible: panel.stagedFile !== null && panel.stagedFile.isImage
+                Layout.preferredWidth: Style.space(36)
+                Layout.preferredHeight: Style.space(36)
+                source: panel.stagedFile && panel.stagedFile.isImage ? M.fileUrl(panel.stagedFile.path) : ""
+                fillMode: Image.PreserveAspectCrop
+                clip: true
+                asynchronous: true
+                sourceSize.width: 96
+                sourceSize.height: 96
+              }
+
+              Text {
+                visible: panel.stagedFile !== null && !panel.stagedFile.isImage
+                text: panel.fileGlyph
+                textFormat: Text.PlainText
+                color: panel.accent
+                font.family: panel.fontFamily
+                font.pixelSize: Style.font.title
+              }
+
+              ColumnLayout {
+                Layout.fillWidth: true
+                spacing: 0
+
+                Text {
+                  Layout.fillWidth: true
+                  text: panel.stagedFile ? String(panel.stagedFile.name || "") : ""
+                  textFormat: Text.PlainText
+                  color: panel.foreground
+                  font.family: panel.fontFamily
+                  font.pixelSize: Style.font.body
+                  elide: Text.ElideMiddle
+                }
+
+                Text {
+                  visible: panel.stagedFile !== null && panel.stagedFile.size > 0
+                  text: panel.stagedFile ? M.formatBytes(panel.stagedFile.size) : ""
+                  textFormat: Text.PlainText
+                  color: panel.dim
+                  font.family: panel.fontFamily
+                  font.pixelSize: Style.font.caption
+                }
+              }
+
+              PanelActionButton {
+                iconText: panel.closeGlyph
+                tooltipText: M.neutralize(strings.t("action.removeAttachment"))
+                foreground: panel.foreground
+                fontFamily: panel.fontFamily
+                enabled: !panel.sending
+                onClicked: panel.stagedFile = null
+              }
+            }
+          }
+
+          RowLayout {
+            width: parent.width
+            spacing: Style.space(6)
+
+            PanelActionButton {
+              iconText: panel.attachGlyph
+              tooltipText: M.neutralize(strings.t("action.attach"))
+              foreground: panel.foreground
+              fontFamily: panel.fontFamily
+              enabled: !panel.sending && !panel.filePicking
+              onClicked: panel.pickAttachment()
+            }
+
+            PanelActionButton {
+              iconText: panel.pasteGlyph
+              tooltipText: M.neutralize(strings.t("action.paste"))
+              foreground: panel.foreground
+              fontFamily: panel.fontFamily
+              enabled: !panel.sending && !panel.pasting
+              onClicked: panel.pasteAttachment()
+            }
+
+            TextField {
+              id: composeMsgField
+
+              Layout.fillWidth: true
+              placeholderText: panel.sending ? strings.t("composer.sending") : strings.t("compose.messagePlaceholder")
+              foreground: panel.foreground
+              accent: panel.accent
+              enabled: !panel.sending
+              hasCursor: activeFocus
+              onAccepted: panel.sendNewChat()
+              Keys.onEscapePressed: function (event) {
+                if (composeMsgField.text !== "")
+                  composeMsgField.text = "";
+                else
+                  panel.backToInbox();
+                event.accepted = true;
+              }
+              Keys.onPressed: function (event) {
+                var ctrl = (event.modifiers & Qt.ControlModifier) !== 0;
+                var shift = (event.modifiers & Qt.ShiftModifier) !== 0;
+                if (ctrl && event.key === Qt.Key_V) {
+                  if (shift) {
+                    var before = composeMsgField.text;
+                    composeMsgField.paste();
+                    if (composeMsgField.text === before && !composeMsgField.canPaste)
+                      panel.pasteAttachment();
+                    event.accepted = true;
+                  } else if (!composeMsgField.canPaste) {
+                    panel.pasteAttachment();
+                    event.accepted = true;
+                  }
+                }
+              }
+            }
+
+            PanelActionButton {
+              iconText: panel.sendGlyph
+              tooltipText: M.neutralize(strings.t("action.send"))
+              foreground: panel.canSendNew ? panel.accent : panel.dim
+              hoverColor: panel.accent
+              fontFamily: panel.fontFamily
+              enabled: panel.canSendNew
+              onClicked: panel.sendNewChat()
+            }
+          }
+        }
+
+        // ==================== THREAD VIEW ====================
+        Column {
+          id: threadView
+
+          visible: !panel.composeMode && panel.activeChat !== null
+          width: parent.width
+          spacing: Style.space(10)
+
+          // Thread header
+          RowLayout {
+            width: parent.width
+            spacing: Style.space(8)
+
+            PanelActionButton {
+              iconText: panel.backGlyph
+              tooltipText: M.neutralize(strings.t("action.back"))
+              foreground: panel.foreground
+              fontFamily: panel.fontFamily
+              onClicked: panel.backToInbox()
+            }
+
+            ColumnLayout {
+              Layout.fillWidth: true
+              spacing: Style.space(1)
+              visible: !panel.renaming
+
+              Text {
+                Layout.fillWidth: true
+                text: panel.activeChat ? String(panel.activeChat.title || "") : ""
+                textFormat: Text.PlainText
+                color: panel.foreground
+                font.family: panel.fontFamily
+                font.pixelSize: Style.font.title
+                font.bold: true
+                elide: Text.ElideRight
+              }
+
+              Text {
+                Layout.fillWidth: true
+                visible: panel.activeChat && String(panel.activeChat.subtitle || "") !== ""
+                text: panel.activeChat ? String(panel.activeChat.subtitle || "") : ""
+                textFormat: Text.PlainText
+                color: panel.dim
+                font.family: panel.fontFamily
+                font.pixelSize: Style.font.caption
+                elide: Text.ElideRight
+              }
+            }
+
+            TextField {
+              id: renameField
+
+              Layout.fillWidth: true
+              visible: panel.renaming
+              placeholderText: strings.t("rename.placeholder")
+              foreground: panel.foreground
+              accent: panel.accent
+              hasCursor: activeFocus
+              onAccepted: panel.saveAlias()
+              Keys.onEscapePressed: function (event) {
+                panel.renaming = false;
+                composerField.forceActiveFocus();
+                event.accepted = true;
+              }
+            }
+
+            PanelActionButton {
+              visible: panel.renaming
+              iconText: panel.checkGlyph
+              tooltipText: M.neutralize(strings.t("action.saveName"))
+              foreground: panel.accent
+              fontFamily: panel.fontFamily
+              enabled: !panel.savingAlias
+              onClicked: panel.saveAlias()
+            }
+
+            PanelActionButton {
+              visible: !panel.renaming && panel.activeChat !== null && !panel.activeChat.isGroup && String(panel.activeChat.handle || "") !== ""
+              iconText: panel.renameGlyph
+              tooltipText: M.neutralize(strings.t("action.rename"))
+              foreground: panel.foreground
+              fontFamily: panel.fontFamily
+              onClicked: panel.startRename()
+            }
+
+            PanelActionButton {
+              iconText: panel.refreshGlyph
+              tooltipText: M.neutralize(strings.t("action.refresh"))
+              foreground: panel.foreground
+              fontFamily: panel.fontFamily
+              enabled: !panel.fetchingMessages
+              onClicked: panel.refreshMessages(false)
+            }
+          }
+
+          Text {
+            width: parent.width
+            visible: panel.errorText !== ""
+            text: panel.errorText
+            textFormat: Text.PlainText
+            color: Commons.Color.urgent
+            font.family: panel.fontFamily
+            font.pixelSize: Style.font.caption
+            wrapMode: Text.WordWrap
+          }
+
+          Text {
+            width: parent.width
+            visible: panel.noticeText !== "" && panel.errorText === ""
+            text: panel.noticeText
+            textFormat: Text.PlainText
+            color: panel.dim
+            font.family: panel.fontFamily
+            font.pixelSize: Style.font.caption
+            wrapMode: Text.WordWrap
+          }
+
+          // Messages scroll region
+          Flickable {
+            id: threadFlick
+
+            width: parent.width
+            height: Style.space(360)
+            contentWidth: width
+            contentHeight: Math.max(Style.space(40), messagesColumn.implicitHeight)
+            clip: true
+            boundsBehavior: Flickable.StopAtBounds
+            flickableDirection: Flickable.VerticalFlick
+            interactive: contentHeight > height
+            maximumFlickVelocity: 6000
+            flickDeceleration: 2500
+            onContentYChanged: {
+              panel._stickyBottom = (contentY + height >= contentHeight - Style.space(48));
+            }
+            onContentHeightChanged: {
+              if (panel._stickyBottom && contentHeight > height)
+                contentY = Math.max(0, contentHeight - height);
+            }
+            Controls.ScrollBar.vertical: Controls.ScrollBar {
+              policy: Controls.ScrollBar.AsNeeded
+            }
+
+            WheelHandler {
+              acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+              target: null
+              onWheel: function (event) {
+                var isMouse = event.device && event.device.type === PointerDevice.Mouse;
+                var delta = isMouse
+                  ? (event.angleDelta.y / 120) * Style.space(130)
+                  : (event.pixelDelta.y !== 0
+                    ? event.pixelDelta.y * 2.2
+                    : (event.angleDelta.y / 120) * Style.space(130));
+                if (delta === 0) { event.accepted = false; return; }
+                var maxY = Math.max(0, threadFlick.contentHeight - threadFlick.height);
+                threadFlick.contentY = Math.max(0, Math.min(maxY, threadFlick.contentY - delta));
+                event.accepted = true;
+              }
+            }
+
+            Column {
+              id: messagesColumn
+
+              width: threadFlick.width - Style.space(6)
+              topPadding: Style.space(4)
+              bottomPadding: Style.space(10)
+              spacing: Style.space(6)
+
+              Text {
+                width: parent.width
+                visible: panel.messages.length === 0
+                text: panel.fetchingMessages ? strings.t("empty.threadLoading") : strings.t("empty.threadNone")
+                textFormat: Text.PlainText
+                color: panel.dim
+                font.family: panel.fontFamily
+                font.pixelSize: Style.font.body
+                horizontalAlignment: Text.AlignHCenter
+                topPadding: Style.space(24)
+              }
+
+              Repeater {
+                model: panel.messages
+
+                MessageRow {
+                  required property var modelData
+                  required property int index
+
+                  width: messagesColumn.width
+                  msg: modelData
+                  showSender: panel.activeChat !== null
+                    && panel.activeChat.isGroup
+                    && !modelData.isFromMe
+                    && (index === 0
+                      || panel.messages[index - 1].isFromMe
+                      || panel.messages[index - 1].senderName !== modelData.senderName)
+                  showTimestamp: index === 0
+                    || M.showTimeBreak(panel.messages[index - 1].dateMs, modelData.dateMs)
+                }
+              }
+            }
+          }
+
+          // Staged attachment preview strip
+          BorderSurface {
+            visible: panel.stagedFile !== null
+            width: parent.width
+            implicitHeight: stagedRow.implicitHeight + Style.space(10)
+            radius: Style.cornerRadius
+            color: Qt.rgba(panel.foreground.r, panel.foreground.g, panel.foreground.b, 0.06)
+            borderSpec: Border.controlSpec("normal", panel.foreground, panel.accent)
+
+            RowLayout {
+              id: stagedRow
+
+              anchors.left: parent.left
+              anchors.right: parent.right
+              anchors.verticalCenter: parent.verticalCenter
+              anchors.leftMargin: Style.space(8)
+              anchors.rightMargin: Style.space(6)
+              spacing: Style.space(8)
+
+              Image {
+                visible: panel.stagedFile !== null && panel.stagedFile.isImage
+                Layout.preferredWidth: Style.space(36)
+                Layout.preferredHeight: Style.space(36)
+                source: panel.stagedFile && panel.stagedFile.isImage ? M.fileUrl(panel.stagedFile.path) : ""
+                fillMode: Image.PreserveAspectCrop
+                clip: true
+                asynchronous: true
+                sourceSize.width: 96
+                sourceSize.height: 96
+              }
+
+              Text {
+                visible: panel.stagedFile !== null && !panel.stagedFile.isImage
+                text: panel.fileGlyph
+                textFormat: Text.PlainText
+                color: panel.accent
+                font.family: panel.fontFamily
+                font.pixelSize: Style.font.title
+              }
+
+              ColumnLayout {
+                Layout.fillWidth: true
+                spacing: 0
+
+                Text {
+                  Layout.fillWidth: true
+                  text: panel.stagedFile ? String(panel.stagedFile.name || "") : ""
+                  textFormat: Text.PlainText
+                  color: panel.foreground
+                  font.family: panel.fontFamily
+                  font.pixelSize: Style.font.body
+                  elide: Text.ElideMiddle
+                }
+
+                Text {
+                  visible: panel.stagedFile !== null && panel.stagedFile.size > 0
+                  text: panel.stagedFile ? M.formatBytes(panel.stagedFile.size) : ""
+                  textFormat: Text.PlainText
+                  color: panel.dim
+                  font.family: panel.fontFamily
+                  font.pixelSize: Style.font.caption
+                }
+              }
+
+              PanelActionButton {
+                iconText: panel.closeGlyph
+                tooltipText: M.neutralize(strings.t("action.removeAttachment"))
+                foreground: panel.foreground
+                fontFamily: panel.fontFamily
+                enabled: !panel.sending
+                onClicked: panel.stagedFile = null
+              }
+            }
+          }
+
+          // Composer row
+          RowLayout {
+            width: parent.width
+            spacing: Style.space(6)
+
+            PanelActionButton {
+              iconText: panel.attachGlyph
+              tooltipText: M.neutralize(strings.t("action.attach"))
+              foreground: panel.foreground
+              fontFamily: panel.fontFamily
+              enabled: !panel.sending && !panel.filePicking
+              onClicked: panel.pickAttachment()
+            }
+
+            PanelActionButton {
+              iconText: panel.pasteGlyph
+              tooltipText: M.neutralize(strings.t("action.paste"))
+              foreground: panel.foreground
+              fontFamily: panel.fontFamily
+              enabled: !panel.sending && !panel.pasting
+              onClicked: panel.pasteAttachment()
+            }
+
+            TextField {
+              id: composerField
+
+              Layout.fillWidth: true
+              placeholderText: panel.sending ? strings.t("composer.sending") : strings.t("composer.placeholder")
+              foreground: panel.foreground
+              accent: panel.accent
+              enabled: !panel.sending
+              hasCursor: activeFocus
+              onAccepted: panel.sendMessage()
+              Keys.onEscapePressed: function (event) {
+                if (composerField.text !== "") {
+                  composerField.text = "";
+                } else {
+                  panel.backToInbox();
+                }
+                event.accepted = true;
+              }
+              Keys.onPressed: function (event) {
+                var ctrl = (event.modifiers & Qt.ControlModifier) !== 0;
+                var shift = (event.modifiers & Qt.ShiftModifier) !== 0;
+                if (ctrl && event.key === Qt.Key_V) {
+                  if (shift) {
+                    var before = composerField.text;
+                    composerField.paste();
+                    if (composerField.text === before && !composerField.canPaste)
+                      panel.pasteAttachment();
+                    event.accepted = true;
+                  } else if (!composerField.canPaste) {
+                    panel.pasteAttachment();
+                    event.accepted = true;
+                  }
+                }
+              }
+            }
+
+            PanelActionButton {
+              iconText: panel.sendGlyph
+              tooltipText: M.neutralize(strings.t("action.send"))
+              foreground: panel.canSend ? panel.accent : panel.dim
+              hoverColor: panel.accent
+              fontFamily: panel.fontFamily
+              enabled: panel.canSend
+              onClicked: panel.sendMessage()
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // --- inbox conversation row ----------------------------------------------
+
+  component ChatRow: CursorSurface {
+    id: chatRow
+
+    property var chat: ({})
+    readonly property bool isUnread: chatRow.chat.unread === true
+    readonly property string previewLine: {
+      var raw = String(chatRow.chat.lastText || "");
+      if (raw === "")
+        return strings.t("preview.empty");
+      return chatRow.chat.lastFromMe ? strings.t("preview.you").arg(raw) : raw;
+    }
+
+    hasCursor: panel.cursorActive && panel.cursor === chatRow.chat.index
+    foreground: panel.foreground
+    implicitHeight: chatRowLayout.implicitHeight + Style.space(12)
+
+    MouseArea {
+      anchors.fill: parent
+      hoverEnabled: true
+      cursorShape: Qt.PointingHandCursor
+      onEntered: {
+        panel.cursorActive = true;
+        panel.cursor = chatRow.chat.index;
+      }
+      onClicked: panel.openChat(chatRow.chat)
+    }
+
+    RowLayout {
+      id: chatRowLayout
+
+      anchors.left: parent.left
+      anchors.right: parent.right
+      anchors.verticalCenter: parent.verticalCenter
+      anchors.leftMargin: Style.space(8)
+      anchors.rightMargin: Style.space(8)
+      spacing: Style.space(10)
+
+      // Monogram / group avatar
+      Rectangle {
+        Layout.preferredWidth: Style.space(32)
+        Layout.preferredHeight: Style.space(32)
+        radius: width / 2
+        color: chatRow.isUnread
+          ? Qt.rgba(panel.accent.r, panel.accent.g, panel.accent.b, 0.22)
+          : Qt.rgba(panel.foreground.r, panel.foreground.g, panel.foreground.b, 0.10)
+        border.width: chatRow.isUnread ? Math.max(1, Style.normalBorderWidth) : 0
+        border.color: panel.accent
+
+        Text {
+          anchors.centerIn: parent
+          text: chatRow.chat.isGroup ? panel.groupGlyph : M.initials(chatRow.chat.title, false)
+          textFormat: Text.PlainText
+          color: chatRow.isUnread ? panel.accent : panel.foreground
+          font.family: panel.fontFamily
+          font.pixelSize: chatRow.chat.isGroup ? Style.font.body : Style.font.caption
+          font.bold: !chatRow.chat.isGroup
+        }
+      }
+
+      ColumnLayout {
+        Layout.fillWidth: true
+        spacing: Style.space(2)
+
+        RowLayout {
+          Layout.fillWidth: true
+          spacing: Style.space(6)
+
+          Text {
+            Layout.fillWidth: true
+            text: String(chatRow.chat.title || "")
+            textFormat: Text.PlainText
+            color: chatRow.isUnread ? panel.accent : panel.foreground
+            font.family: panel.fontFamily
+            font.pixelSize: Style.font.body
+            font.bold: chatRow.isUnread
+            elide: Text.ElideRight
+          }
+
+          Text {
+            text: M.formatRelativeTime(chatRow.chat.lastDateMs, panel.nowMs, panel.dateLocale)
+            textFormat: Text.PlainText
+            color: chatRow.isUnread ? panel.accent : panel.dim
+            font.family: panel.fontFamily
+            font.pixelSize: Style.font.caption
+            font.bold: chatRow.isUnread
+          }
+        }
+
+        Text {
+          Layout.fillWidth: true
+          text: chatRow.previewLine
+          textFormat: Text.PlainText
+          color: chatRow.isUnread ? panel.foreground : panel.dim
+          font.family: panel.fontFamily
+          font.pixelSize: Style.font.caption
+          elide: Text.ElideRight
+          maximumLineCount: 1
+        }
+      }
+    }
+  }
+
+  // --- message bubble row --------------------------------------------------
+
+  component MessageRow: Column {
+    id: msgRow
+
+    property var msg: ({})
+    property bool showSender: false
+    property bool showTimestamp: false
+    readonly property bool outgoing: msgRow.msg.isFromMe === true
+    readonly property bool isPending: msgRow.msg.pending === true
+    readonly property var msgLinks: M.extractLinks(msgRow.msg.text)
+    readonly property bool linkOnly: M.isSingleLinkMessage(msgRow.msg.text, msgRow.msgLinks)
+    readonly property real maxBubbleWidth: Math.round(msgRow.width * 0.80)
+
+    spacing: Style.space(3)
+
+    Text {
+      visible: msgRow.showTimestamp && msgRow.msg.dateMs > 0
+      width: parent.width
+      text: M.formatRelativeTime(msgRow.msg.dateMs, panel.nowMs, panel.dateLocale)
+        + (msgRow.msg.dateMs > 0 && M.formatRelativeTime(msgRow.msg.dateMs, panel.nowMs, panel.dateLocale) !== M.formatBubbleTime(msgRow.msg.dateMs, panel.dateLocale)
+          ? " · " + M.formatBubbleTime(msgRow.msg.dateMs, panel.dateLocale) : "")
+      textFormat: Text.PlainText
+      color: panel.dim
+      font.family: panel.fontFamily
+      font.pixelSize: Style.font.caption
+      horizontalAlignment: Text.AlignHCenter
+      topPadding: Style.space(4)
+      bottomPadding: Style.space(2)
+    }
+
+    Text {
+      visible: msgRow.showSender && String(msgRow.msg.senderName || "") !== ""
+      width: parent.width
+      text: String(msgRow.msg.senderName || "")
+      textFormat: Text.PlainText
+      color: panel.dim
+      font.family: panel.fontFamily
+      font.pixelSize: Style.font.caption
+      leftPadding: Style.space(6)
+      elide: Text.ElideRight
+    }
+
+    Item {
+      width: parent.width
+      height: bubble.height
+      implicitHeight: bubble.height
+
+      Rectangle {
+        id: bubble
+
+        readonly property real innerMaxW: Math.max(Style.space(80), msgRow.maxBubbleWidth - Style.space(18))
+
+        anchors.right: msgRow.outgoing ? parent.right : undefined
+        anchors.left: msgRow.outgoing ? undefined : parent.left
+        width: Math.min(msgRow.maxBubbleWidth, Math.max(Style.space(44), bubbleContent.implicitWidth + Style.space(18)))
+        height: bubbleContent.implicitHeight + Style.space(12)
+        implicitHeight: height
+        radius: Math.max(Style.space(8), Style.cornerRadius)
+        clip: true
+        opacity: msgRow.isPending ? 0.72 : 1.0
+        color: msgRow.outgoing
+          ? Qt.rgba(panel.accent.r, panel.accent.g, panel.accent.b, 0.22)
+          : Qt.rgba(panel.foreground.r, panel.foreground.g, panel.foreground.b, 0.09)
+
+        ColumnLayout {
+          id: bubbleContent
+
+          x: Style.space(9)
+          y: Style.space(6)
+          spacing: Style.space(6)
+
+          // Inline attachments
+          Repeater {
+            model: msgRow.msg.attachments || []
+
+            Item {
+              id: attItem
+
+              required property var modelData
+              readonly property string resolvedThumb: String(modelData.thumbPath || panel.thumbPaths[modelData.guid] || "")
+              readonly property bool isImageAtt: modelData.isImage === true
+              readonly property bool hasThumb: isImageAtt && resolvedThumb !== ""
+              readonly property bool isLoadingImg: isImageAtt && !hasThumb && panel.thumbFailed[modelData.guid] !== true
+              readonly property real maxThumbW: Math.min(bubble.innerMaxW, Style.space(220))
+              readonly property real maxThumbH: Style.space(180)
+              readonly property real thumbScale: thumbImg.status === Image.Ready && thumbImg.implicitWidth > 0 && thumbImg.implicitHeight > 0
+                ? Math.min(maxThumbW / thumbImg.implicitWidth, maxThumbH / thumbImg.implicitHeight)
+                : 0
+              readonly property real thumbBoxW: thumbScale > 0
+                ? Math.max(Style.space(64), Math.round(thumbImg.implicitWidth * thumbScale))
+                : maxThumbW
+              readonly property real thumbBoxH: thumbScale > 0
+                ? Math.max(Style.space(54), Math.round(thumbImg.implicitHeight * thumbScale))
+                : Style.space(110)
+
+              implicitWidth: hasThumb
+                ? thumbBoxW
+                : (isLoadingImg ? Math.min(bubble.innerMaxW, Style.space(170)) : Math.min(bubble.innerMaxW, Math.max(Style.space(60), attFileRow.implicitWidth)))
+              implicitHeight: hasThumb
+                ? thumbBoxH
+                : (isLoadingImg ? Style.space(84) : Math.max(Style.space(20), attFileRow.implicitHeight))
+              Layout.preferredWidth: implicitWidth
+              Layout.preferredHeight: implicitHeight
+              Layout.maximumWidth: bubble.innerMaxW
+              clip: true
+
+              Rectangle {
+                visible: attItem.hasThumb
+                anchors.fill: parent
+                radius: Math.max(Style.space(4), Style.cornerRadius - 2)
+                color: Qt.rgba(panel.foreground.r, panel.foreground.g, panel.foreground.b, 0.06)
+                clip: true
+
+                Image {
+                  id: thumbImg
+
+                  anchors.fill: parent
+                  source: attItem.hasThumb ? M.fileUrl(attItem.resolvedThumb) : ""
+                  fillMode: Image.PreserveAspectFit
+                  asynchronous: true
+                  cache: true
+                  sourceSize.width: 440
+                }
+
+                MouseArea {
+                  anchors.fill: parent
+                  cursorShape: Qt.PointingHandCursor
+                  onClicked: panel.openAttachment(attItem.modelData)
+                }
+              }
+
+              Rectangle {
+                visible: attItem.isLoadingImg
+                anchors.fill: parent
+                radius: Math.max(Style.space(4), Style.cornerRadius - 2)
+                color: Qt.rgba(panel.foreground.r, panel.foreground.g, panel.foreground.b, 0.08)
+
+                Row {
+                  anchors.centerIn: parent
+                  spacing: Style.space(6)
+
+                  Text {
+                    text: panel.imageGlyph
+                    textFormat: Text.PlainText
+                    color: panel.dim
+                    font.family: panel.fontFamily
+                    font.pixelSize: Style.font.body
+                  }
+
+                  Text {
+                    text: strings.t("attachment.loadingImage")
+                    textFormat: Text.PlainText
+                    color: panel.dim
+                    font.family: panel.fontFamily
+                    font.pixelSize: Style.font.caption
+                    anchors.verticalCenter: parent.verticalCenter
+                  }
+                }
+
+                MouseArea {
+                  anchors.fill: parent
+                  cursorShape: Qt.PointingHandCursor
+                  onClicked: panel.openAttachment(attItem.modelData)
+                }
+              }
+
+              RowLayout {
+                id: attFileRow
+
+                visible: !attItem.hasThumb && !attItem.isLoadingImg
+                width: attItem.width
+                anchors.verticalCenter: parent.verticalCenter
+                spacing: Style.space(6)
+
+                Text {
+                  text: panel.fileGlyph
+                  textFormat: Text.PlainText
+                  color: panel.accent
+                  font.family: panel.fontFamily
+                  font.pixelSize: Style.font.body
+                  Layout.alignment: Qt.AlignVCenter
+                }
+
+                Text {
+                  Layout.fillWidth: true
+                  Layout.maximumWidth: Math.max(Style.space(40), bubble.innerMaxW - Style.space(26))
+                  text: String(attItem.modelData.name || "attachment")
+                  textFormat: Text.PlainText
+                  color: panel.foreground
+                  font.family: panel.fontFamily
+                  font.pixelSize: Style.font.body
+                  elide: Text.ElideMiddle
+                  maximumLineCount: 1
+                }
+              }
+
+              MouseArea {
+                visible: !attItem.hasThumb && !attItem.isLoadingImg
+                anchors.fill: parent
+                cursorShape: Qt.PointingHandCursor
+                onClicked: panel.openAttachment(attItem.modelData)
+              }
+            }
+          }
+
+          Text {
+            id: bodyText
+
+            visible: String(msgRow.msg.text || "") !== ""
+            Layout.maximumWidth: bubble.innerMaxW
+            text: String(msgRow.msg.text || "")
+            textFormat: Text.PlainText
+            color: msgRow.linkOnly ? panel.accent : panel.foreground
+            font.family: panel.fontFamily
+            font.pixelSize: Style.font.body
+            font.underline: msgRow.linkOnly
+            wrapMode: Text.Wrap
+            lineHeight: 1.2
+
+            MouseArea {
+              visible: msgRow.linkOnly
+              anchors.fill: parent
+              cursorShape: Qt.PointingHandCursor
+              onClicked: {
+                if (msgRow.msgLinks.length > 0)
+                  panel.openUrl(msgRow.msgLinks[0].url);
+              }
+            }
+          }
+
+          // Clickable link rows when URLs appear alongside text
+          Repeater {
+            model: msgRow.linkOnly ? [] : msgRow.msgLinks
+
+            Item {
+              id: linkChip
+
+              required property var modelData
+
+              implicitWidth: Math.min(bubble.innerMaxW, Math.max(Style.space(60), linkRow.implicitWidth))
+              implicitHeight: Math.max(Style.space(18), linkRow.implicitHeight)
+              Layout.preferredWidth: implicitWidth
+              Layout.preferredHeight: implicitHeight
+              Layout.maximumWidth: bubble.innerMaxW
+              clip: true
+
+              RowLayout {
+                id: linkRow
+
+                width: linkChip.width
+                anchors.verticalCenter: parent.verticalCenter
+                spacing: Style.space(5)
+
+                Text {
+                  text: panel.linkGlyph
+                  textFormat: Text.PlainText
+                  color: panel.accent
+                  font.family: panel.fontFamily
+                  font.pixelSize: Style.font.caption
+                  Layout.alignment: Qt.AlignVCenter
+                }
+
+                Text {
+                  Layout.fillWidth: true
+                  Layout.maximumWidth: Math.max(Style.space(40), bubble.innerMaxW - Style.space(22))
+                  text: String(linkChip.modelData.display || linkChip.modelData.url || "")
+                  textFormat: Text.PlainText
+                  color: panel.accent
+                  font.family: panel.fontFamily
+                  font.pixelSize: Style.font.caption
+                  font.underline: true
+                  elide: Text.ElideRight
+                  maximumLineCount: 1
+                }
+              }
+
+              MouseArea {
+                anchors.fill: parent
+                cursorShape: Qt.PointingHandCursor
+                onClicked: panel.openUrl(linkChip.modelData.url)
+              }
+            }
+          }
+        }
+      }
+    }
+
+    Text {
+      visible: msgRow.isPending
+      width: parent.width
+      text: strings.t("message.sending")
+      textFormat: Text.PlainText
+      color: panel.dim
+      font.family: panel.fontFamily
+      font.pixelSize: Style.font.caption
+      horizontalAlignment: Text.AlignRight
+      rightPadding: Style.space(6)
+    }
+
+    Text {
+      visible: msgRow.msg.reactions && msgRow.msg.reactions.length > 0
+      width: parent.width
+      text: msgRow.msg.reactions ? msgRow.msg.reactions.join(" · ") : ""
+      textFormat: Text.PlainText
+      color: panel.dim
+      font.family: panel.fontFamily
+      font.pixelSize: Style.font.caption
+      horizontalAlignment: msgRow.outgoing ? Text.AlignRight : Text.AlignLeft
+      leftPadding: msgRow.outgoing ? 0 : Style.space(6)
+      rightPadding: msgRow.outgoing ? Style.space(6) : 0
+    }
+  }
+}
