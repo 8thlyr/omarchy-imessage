@@ -44,6 +44,11 @@ Panel {
   readonly property string bellOffGlyph: "󰂛"
   readonly property string composeGlyph: "󰤌"
   readonly property string contactsGlyph: "󰛋"
+  readonly property string reactGlyph: "󰇵"
+  readonly property string heartGlyph: "󰋑"
+  readonly property string thumbUpGlyph: "󰔓"
+  readonly property string thumbDownGlyph: "󰔑"
+  readonly property var tapbackTypes: ["love", "like", "dislike", "laugh", "emphasize", "question"]
 
   readonly property string bridgePath: decodeURIComponent(String(Qt.resolvedUrl("bridge.py")).replace(/^file:\/\//, ""))
   readonly property int chatLimit: 10
@@ -68,17 +73,21 @@ Panel {
   property var activeChat: null
   property var serverMessages: []
   property var pendingMessages: []
+  property var pendingReactions: []
   property var messages: []
   property var messageCache: ({})
   property var thumbPaths: ({})
   property var thumbFailed: ({})
   property var _activeSend: null
+  property var _activeReact: null
   property int _postSendAttempts: 0
   property bool _stickyBottom: true
+  property string reactingMessageGuid: ""
 
   property bool fetchingChats: false
   property bool fetchingMessages: false
   property bool sending: false
+  property bool reacting: false
   property bool filePicking: false
   property bool importingContacts: false
   property bool pasting: false
@@ -140,6 +149,45 @@ Panel {
     if (k === "document") return panel.docGlyph;
     if (k === "image") return panel.imageGlyph;
     return panel.fileGlyph;
+  }
+
+  function tapbackGlyph(rtype, emoji) {
+    var t = String(rtype || "").toLowerCase();
+    if (t === "love") return panel.heartGlyph;
+    if (t === "like") return panel.thumbUpGlyph;
+    if (t === "dislike") return panel.thumbDownGlyph;
+    if (t === "laugh") return "HA";
+    if (t === "emphasize") return "!!";
+    if (t === "question") return "?";
+    if (t === "emoji") return String(emoji || "");
+    return "";
+  }
+
+  function tapbackIsTextMark(rtype) {
+    var t = String(rtype || "").toLowerCase();
+    return t === "laugh" || t === "emphasize" || t === "question";
+  }
+
+  function tapbackActionLabel(rtype) {
+    var t = String(rtype || "").toLowerCase();
+    if (t === "love") return strings.t("tapback.love");
+    if (t === "like") return strings.t("tapback.like");
+    if (t === "dislike") return strings.t("tapback.dislike");
+    if (t === "laugh") return strings.t("tapback.laugh");
+    if (t === "emphasize") return strings.t("tapback.emphasize");
+    if (t === "question") return strings.t("tapback.question");
+    return strings.t("tapback.reacted");
+  }
+
+  function tapbackPastLabel(rtype) {
+    var t = String(rtype || "").toLowerCase();
+    if (t === "love") return strings.t("tapback.loved");
+    if (t === "like") return strings.t("tapback.liked");
+    if (t === "dislike") return strings.t("tapback.disliked");
+    if (t === "laugh") return strings.t("tapback.laughed");
+    if (t === "emphasize") return strings.t("tapback.emphasized");
+    if (t === "question") return strings.t("tapback.questioned");
+    return strings.t("tapback.reacted");
   }
 
   function errorMessage(code, detail) {
@@ -243,8 +291,104 @@ Panel {
       panel.activeChat.guid,
       Date.now()
     );
-    panel.messages = merged.messages;
+    var withReacts = M.applyPendingReactions(
+      merged.messages,
+      panel.pendingReactions,
+      panel.activeChat.guid,
+      Date.now(),
+      strings.t("tapback.you")
+    );
+    panel.messages = withReacts.messages;
     panel.pendingMessages = merged.pending;
+    panel.pendingReactions = withReacts.pendingReactions;
+  }
+
+  function toggleReactionPicker(messageGuid) {
+    var g = String(messageGuid || "");
+    if (g === "")
+      return;
+    panel.reactingMessageGuid = (panel.reactingMessageGuid === g ? "" : g);
+  }
+
+  function removePendingReaction(localId) {
+    var next = [];
+    for (var i = 0; i < panel.pendingReactions.length; i++) {
+      if (panel.pendingReactions[i].localId !== localId)
+        next.push(panel.pendingReactions[i]);
+    }
+    panel.pendingReactions = next;
+    panel.rebuildThreadMessages();
+  }
+
+  function confirmPendingReaction(localId) {
+    var next = [];
+    for (var i = 0; i < panel.pendingReactions.length; i++) {
+      var item = panel.pendingReactions[i];
+      if (item.localId === localId)
+        next.push(Object.assign({}, item, { confirmed: true }));
+      else
+        next.push(item);
+    }
+    panel.pendingReactions = next;
+    panel.rebuildThreadMessages();
+  }
+
+  function sendReaction(msg, reactionType) {
+    if (!panel.activeChat || !panel.activeChat.guid || !msg || !msg.guid || msg.pending === true)
+      return;
+    var rtype = String(reactionType || "").toLowerCase();
+    if (panel.tapbackTypes.indexOf(rtype) < 0)
+      return;
+    if (panel.reacting && panel.previewState === "")
+      return;
+
+    var currentMine = M.userReactionType(msg.reactions);
+    var remove = (currentMine === rtype);
+    var now = Date.now();
+    var localId = "react-" + now + "-" + Math.floor(Math.random() * 10000);
+    var chatGuid = String(panel.activeChat.guid);
+    var msgGuid = String(msg.guid);
+
+    panel.reactingMessageGuid = "";
+    panel.errorText = "";
+
+    var nextPending = [];
+    for (var i = 0; i < panel.pendingReactions.length; i++) {
+      var p = panel.pendingReactions[i];
+      if (!(p.chatGuid === chatGuid && p.messageGuid === msgGuid))
+        nextPending.push(p);
+    }
+    var pendingItem = {
+      localId: localId,
+      chatGuid: chatGuid,
+      messageGuid: msgGuid,
+      reaction: rtype,
+      removed: remove,
+      sentAtMs: now,
+      confirmed: panel.previewState !== ""
+    };
+    nextPending.push(pendingItem);
+    panel.pendingReactions = nextPending;
+    panel.rebuildThreadMessages();
+
+    if (panel.previewState !== "")
+      return;
+
+    panel.reacting = true;
+    panel._activeReact = pendingItem;
+    reactTimeout.restart();
+    var args = [
+      "python3",
+      panel.bridgePath,
+      "react",
+      chatGuid,
+      msgGuid,
+      rtype
+    ];
+    if (remove)
+      args.push("--remove");
+    reactProcess.command = args;
+    reactProcess.running = true;
   }
 
   // --- thread fetching & navigation ----------------------------------------
@@ -255,6 +399,7 @@ Panel {
     panel.composeMode = false;
     panel.activeChat = chat;
     panel.renaming = false;
+    panel.reactingMessageGuid = "";
     panel.errorText = "";
     panel.noticeText = "";
     panel.stagedFile = null;
@@ -312,6 +457,7 @@ Panel {
     panel.composeMode = true;
     panel.composeService = "iMessage";
     panel.renaming = false;
+    panel.reactingMessageGuid = "";
     panel.errorText = "";
     panel.noticeText = "";
     panel.stagedFile = null;
@@ -381,6 +527,7 @@ Panel {
     panel.activeChat = null;
     panel.composeMode = false;
     panel.renaming = false;
+    panel.reactingMessageGuid = "";
     panel.stagedFile = null;
     panel.errorText = "";
     panel.noticeText = "";
@@ -729,6 +876,8 @@ Panel {
   onOpenedChanged: {
     if (panel.opened)
       panel.onOpen();
+    else
+      panel.reactingMessageGuid = "";
   }
 
   function onOpen() {
@@ -797,19 +946,52 @@ Panel {
     panel.errorText = "";
     panel.noticeText = "";
 
-    if (panel.previewState === "thread") {
+    if (panel.previewState === "thread" || panel.previewState === "thread-react") {
       panel.composeMode = false;
       panel.activeChat = demoChats[0];
       panel.stagedFile = null;
+      panel.pendingReactions = [];
       var photoAtt = panel.previewPhotoPath !== ""
         ? [{ guid: "demo-att-1", name: "desk-coffee.png", mimeType: "image/png", totalBytes: 245760, isImage: true, thumbPath: panel.previewPhotoPath }]
         : [];
       panel.serverMessages = [
-        { guid: "m1", text: "Finally got iMessage running natively in the Omarchy bar", isFromMe: true, dateMs: now - 1800000, senderName: "", attachments: [], reactions: ["Liked"] },
-        { guid: "m2", text: "Wait with zero Mac mini on the desk?", isFromMe: false, dateMs: now - 1650000, senderName: "Noah", attachments: [], reactions: [] },
+        {
+          guid: "m1",
+          text: "Finally got iMessage running natively in the Omarchy bar",
+          isFromMe: true,
+          dateMs: now - 1800000,
+          senderName: "",
+          attachments: [],
+          reactions: [
+            { type: "like", count: 2, fromMe: false, senders: ["Noah", "Sam"], emoji: "" },
+            { type: "love", count: 1, fromMe: true, senders: ["You"], emoji: "" }
+          ]
+        },
+        {
+          guid: "m2",
+          text: "Wait with zero Mac mini on the desk?",
+          isFromMe: false,
+          dateMs: now - 1650000,
+          senderName: "Noah",
+          attachments: [],
+          reactions: [
+            { type: "laugh", count: 1, fromMe: true, senders: ["You"], emoji: "" }
+          ]
+        },
         { guid: "m3", text: "https://github.com/8thlyr/imessage-box", isFromMe: true, dateMs: now - 1500000, senderName: "", attachments: [], reactions: [] },
-        { guid: "m4", text: "Fresh desk setup before the morning coffee", isFromMe: false, dateMs: now - 120000, senderName: "Sam", attachments: photoAtt, reactions: [] }
+        {
+          guid: "m4",
+          text: "Fresh desk setup before the morning coffee",
+          isFromMe: false,
+          dateMs: now - 120000,
+          senderName: "Sam",
+          attachments: photoAtt,
+          reactions: [
+            { type: "emphasize", count: 1, fromMe: false, senders: ["Noah"], emoji: "" }
+          ]
+        }
       ];
+      panel.reactingMessageGuid = panel.previewState === "thread-react" ? "m2" : "";
       panel.rebuildThreadMessages();
       panel.open();
       panel.scrollThreadToBottom();
@@ -898,7 +1080,7 @@ Panel {
         return;
       panel.refreshMessages(false);
       panel._postSendAttempts++;
-      if (panel._postSendAttempts < 2 && panel.pendingMessages.length > 0) {
+      if (panel._postSendAttempts < 2 && (panel.pendingMessages.length > 0 || panel.pendingReactions.length > 0)) {
         interval = 2500;
         restart();
       } else {
@@ -955,6 +1137,22 @@ Panel {
         if (panel.stagedFile === null && active.stagedFile)
           panel.stagedFile = active.stagedFile;
       }
+      panel.errorText = strings.t("error.timeout");
+    }
+  }
+
+  Timer {
+    id: reactTimeout
+    interval: 35 * 1000
+    onTriggered: {
+      if (!panel.reacting)
+        return;
+      panel.reacting = false;
+      reactProcess.running = false;
+      var active = panel._activeReact;
+      panel._activeReact = null;
+      if (active)
+        panel.removePendingReaction(active.localId);
       panel.errorText = strings.t("error.timeout");
     }
   }
@@ -1055,6 +1253,47 @@ Panel {
             panel.stagedFile = active.stagedFile;
         }
         panel.errorText = errCode === "send" ? strings.t("error.send") : panel.errorMessage(errCode, errDetail);
+      }
+    }
+  }
+
+  Process {
+    id: reactProcess
+    stdout: StdioCollector { id: reactOut; waitForEnd: true }
+    stderr: StdioCollector { waitForEnd: true }
+    onExited: function (exitCode) {
+      panel.reacting = false;
+      reactTimeout.stop();
+      var active = panel._activeReact;
+      panel._activeReact = null;
+      var ok = false;
+      var errCode = "react";
+      var errDetail = "";
+      try {
+        var parsed = M.parseJson(reactOut.text);
+        ok = parsed.ok === true;
+        if (!ok) {
+          if (parsed.error)
+            errCode = parsed.error;
+          if (parsed.detail)
+            errDetail = String(parsed.detail);
+        }
+      } catch (_e) {
+        ok = false;
+      }
+      if (exitCode === 0 && ok) {
+        if (active)
+          panel.confirmPendingReaction(active.localId);
+        panel.errorText = "";
+        panel.chatsFetchedAt = 0;
+        panel.refreshMessages(false);
+        panel._postSendAttempts = 0;
+        postSendRefreshTimer.interval = 1500;
+        postSendRefreshTimer.restart();
+      } else {
+        if (active)
+          panel.removePendingReaction(active.localId);
+        panel.errorText = errCode === "react" ? strings.t("error.react") : panel.errorMessage(errCode, errDetail);
       }
     }
   }
@@ -1291,7 +1530,9 @@ Panel {
       focus: true
       blocked: composerField.activeFocus || renameField.activeFocus || composeToField.activeFocus || composeMsgField.activeFocus
       onCloseRequested: {
-        if (panel.composeMode || panel.activeChat)
+        if (panel.reactingMessageGuid !== "")
+          panel.reactingMessageGuid = "";
+        else if (panel.composeMode || panel.activeChat)
           panel.backToInbox();
         else
           panel.close();
@@ -2069,7 +2310,9 @@ Panel {
               hasCursor: activeFocus
               onAccepted: panel.sendMessage()
               Keys.onEscapePressed: function (event) {
-                if (composerField.text !== "") {
+                if (panel.reactingMessageGuid !== "") {
+                  panel.reactingMessageGuid = "";
+                } else if (composerField.text !== "") {
                   composerField.text = "";
                 } else {
                   panel.backToInbox();
@@ -2223,9 +2466,13 @@ Panel {
     property bool showTimestamp: false
     readonly property bool outgoing: msgRow.msg.isFromMe === true
     readonly property bool isPending: msgRow.msg.pending === true
+    readonly property bool canReact: !msgRow.isPending && String(msgRow.msg.guid || "") !== ""
+    readonly property bool pickerOpen: msgRow.canReact && panel.reactingMessageGuid === msgRow.msg.guid
+    readonly property string myReaction: M.userReactionType(msgRow.msg.reactions)
+    readonly property bool hasReactions: Array.isArray(msgRow.msg.reactions) && msgRow.msg.reactions.length > 0
     readonly property var msgLinks: M.extractLinks(msgRow.msg.text)
     readonly property bool linkOnly: M.isSingleLinkMessage(msgRow.msg.text, msgRow.msgLinks)
-    readonly property real maxBubbleWidth: Math.round(msgRow.width * 0.80)
+    readonly property real maxBubbleWidth: Math.round(msgRow.width * 0.78)
 
     spacing: Style.space(3)
 
@@ -2256,10 +2503,116 @@ Panel {
       elide: Text.ElideRight
     }
 
+    // Inline Tapback picker bar
     Item {
+      visible: msgRow.pickerOpen
+      width: parent.width
+      height: pickerBar.implicitHeight
+      implicitHeight: visible ? pickerBar.implicitHeight : 0
+
+      BorderSurface {
+        id: pickerBar
+
+        anchors.right: msgRow.outgoing ? parent.right : undefined
+        anchors.left: msgRow.outgoing ? undefined : parent.left
+        implicitWidth: pickerRow.implicitWidth + Style.space(10)
+        implicitHeight: pickerRow.implicitHeight + Style.space(6)
+        width: implicitWidth
+        height: implicitHeight
+        radius: Math.round(height / 2)
+        color: Qt.rgba(panel.foreground.r, panel.foreground.g, panel.foreground.b, 0.09)
+        borderSpec: Border.controlSpec("normal", panel.foreground, panel.accent)
+
+        Row {
+          id: pickerRow
+
+          anchors.centerIn: parent
+          spacing: Style.space(2)
+
+          Repeater {
+            model: panel.tapbackTypes
+
+            Rectangle {
+              id: pickBtn
+
+              required property string modelData
+              readonly property bool isMine: msgRow.myReaction === modelData
+              readonly property bool isTextMark: panel.tapbackIsTextMark(modelData)
+              readonly property string actionLabel: panel.tapbackActionLabel(modelData)
+
+              width: Style.space(28)
+              height: Style.space(26)
+              radius: Math.round(height / 2)
+              color: isMine
+                ? Qt.rgba(panel.accent.r, panel.accent.g, panel.accent.b, 0.28)
+                : (pickMouse.containsMouse
+                  ? Qt.rgba(panel.foreground.r, panel.foreground.g, panel.foreground.b, 0.14)
+                  : "transparent")
+              border.width: isMine ? 1 : 0
+              border.color: isMine ? Qt.rgba(panel.accent.r, panel.accent.g, panel.accent.b, 0.72) : "transparent"
+
+              Text {
+                anchors.centerIn: parent
+                text: panel.tapbackGlyph(pickBtn.modelData, "")
+                textFormat: Text.PlainText
+                color: pickBtn.isMine
+                  ? panel.accent
+                  : (pickMouse.containsMouse ? panel.accent : panel.foreground)
+                font.family: panel.fontFamily
+                font.pixelSize: pickBtn.isTextMark ? Style.font.caption : Style.font.body
+                font.bold: pickBtn.isTextMark || pickBtn.isMine
+              }
+
+              MouseArea {
+                id: pickMouse
+
+                anchors.fill: parent
+                hoverEnabled: true
+                cursorShape: Qt.PointingHandCursor
+                enabled: !panel.reacting || panel.previewState !== ""
+                onClicked: panel.sendReaction(msgRow.msg, pickBtn.modelData)
+              }
+
+              PanelToolTip {
+                visible: pickMouse.containsMouse
+                text: M.neutralize(pickBtn.isMine
+                  ? strings.t("tapback.remove").arg(pickBtn.actionLabel)
+                  : pickBtn.actionLabel)
+                fontFamily: panel.fontFamily
+              }
+            }
+          }
+        }
+      }
+    }
+
+    Item {
+      id: bubbleRow
+
       width: parent.width
       height: bubble.height
       implicitHeight: bubble.height
+
+      HoverHandler {
+        id: rowHover
+      }
+
+      PanelActionButton {
+        id: reactTrigger
+
+        visible: msgRow.canReact && (rowHover.hovered || msgRow.pickerOpen)
+        anchors.verticalCenter: bubble.verticalCenter
+        anchors.right: msgRow.outgoing ? bubble.left : undefined
+        anchors.rightMargin: msgRow.outgoing ? Style.space(6) : 0
+        anchors.left: msgRow.outgoing ? undefined : bubble.right
+        anchors.leftMargin: msgRow.outgoing ? 0 : Style.space(6)
+        iconText: panel.reactGlyph
+        tooltipText: M.neutralize(strings.t("action.react"))
+        foreground: msgRow.pickerOpen ? panel.accent : panel.dim
+        hoverColor: panel.accent
+        fontFamily: panel.fontFamily
+        onClicked: panel.toggleReactionPicker(msgRow.msg.guid)
+      }
 
       Rectangle {
         id: bubble
@@ -2277,6 +2630,14 @@ Panel {
         color: msgRow.outgoing
           ? Qt.rgba(panel.accent.r, panel.accent.g, panel.accent.b, 0.22)
           : Qt.rgba(panel.foreground.r, panel.foreground.g, panel.foreground.b, 0.09)
+
+        TapHandler {
+          acceptedButtons: Qt.RightButton
+          onTapped: {
+            if (msgRow.canReact)
+              panel.toggleReactionPicker(msgRow.msg.guid);
+          }
+        }
 
         ColumnLayout {
           id: bubbleContent
@@ -2541,17 +2902,93 @@ Panel {
       rightPadding: Style.space(6)
     }
 
-    Text {
-      visible: msgRow.msg.reactions && msgRow.msg.reactions.length > 0
+    Item {
+      visible: msgRow.hasReactions
       width: parent.width
-      text: msgRow.msg.reactions ? msgRow.msg.reactions.join(" · ") : ""
-      textFormat: Text.PlainText
-      color: panel.dim
-      font.family: panel.fontFamily
-      font.pixelSize: Style.font.caption
-      horizontalAlignment: msgRow.outgoing ? Text.AlignRight : Text.AlignLeft
-      leftPadding: msgRow.outgoing ? 0 : Style.space(6)
-      rightPadding: msgRow.outgoing ? Style.space(6) : 0
+      height: reactFlow.implicitHeight
+      implicitHeight: visible ? reactFlow.implicitHeight : 0
+
+      Flow {
+        id: reactFlow
+
+        width: parent.width
+        layoutDirection: msgRow.outgoing ? Qt.RightToLeft : Qt.LeftToRight
+        spacing: Style.space(4)
+
+        Repeater {
+          model: msgRow.msg.reactions || []
+
+          Rectangle {
+            id: reactBadge
+
+            required property var modelData
+            readonly property bool isMine: modelData.fromMe === true
+            readonly property bool isTextMark: panel.tapbackIsTextMark(modelData.type)
+            readonly property bool canToggle: msgRow.canReact && modelData.type !== "emoji" && (!panel.reacting || panel.previewState !== "")
+            readonly property int reactCount: Math.max(1, Number(modelData.count) || 1)
+
+            width: badgeRow.implicitWidth + Style.space(12)
+            height: Style.space(22)
+            radius: Math.round(height / 2)
+            color: isMine
+              ? Qt.rgba(panel.accent.r, panel.accent.g, panel.accent.b, badgeMouse.containsMouse ? 0.34 : 0.24)
+              : Qt.rgba(panel.foreground.r, panel.foreground.g, panel.foreground.b, badgeMouse.containsMouse ? 0.16 : 0.10)
+            border.width: 1
+            border.color: isMine
+              ? Qt.rgba(panel.accent.r, panel.accent.g, panel.accent.b, 0.68)
+              : Qt.rgba(panel.foreground.r, panel.foreground.g, panel.foreground.b, 0.18)
+
+            Row {
+              id: badgeRow
+
+              anchors.centerIn: parent
+              spacing: Style.space(4)
+
+              Text {
+                anchors.verticalCenter: parent.verticalCenter
+                text: panel.tapbackGlyph(reactBadge.modelData.type, reactBadge.modelData.emoji)
+                textFormat: Text.PlainText
+                color: reactBadge.isMine ? panel.accent : panel.foreground
+                font.family: panel.fontFamily
+                font.pixelSize: reactBadge.isTextMark ? Style.font.caption : Style.font.body
+                font.bold: reactBadge.isTextMark || reactBadge.isMine
+              }
+
+              Text {
+                visible: reactBadge.reactCount > 1
+                anchors.verticalCenter: parent.verticalCenter
+                text: Commons.I18n.formatNumber(reactBadge.reactCount)
+                textFormat: Text.PlainText
+                color: reactBadge.isMine ? panel.accent : panel.dim
+                font.family: panel.fontFamily
+                font.pixelSize: Style.font.caption
+                font.bold: reactBadge.isMine
+              }
+            }
+
+            MouseArea {
+              id: badgeMouse
+
+              anchors.fill: parent
+              hoverEnabled: true
+              cursorShape: reactBadge.canToggle ? Qt.PointingHandCursor : Qt.ArrowCursor
+              onClicked: {
+                if (reactBadge.canToggle)
+                  panel.sendReaction(msgRow.msg, reactBadge.modelData.type);
+              }
+            }
+
+            PanelToolTip {
+              visible: badgeMouse.containsMouse
+              text: M.neutralize(M.formatReactionTooltip(
+                reactBadge.modelData,
+                panel.tapbackPastLabel(reactBadge.modelData.type)
+              ))
+              fontFamily: panel.fontFamily
+            }
+          }
+        }
+      }
     }
   }
 }

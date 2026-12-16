@@ -5,6 +5,15 @@ var MAX_CHATS = 15;
 var MAX_MESSAGES = 60;
 var MAX_TEXT = 2000;
 var MAX_TITLE = 100;
+var TAPBACK_TYPES = ["love", "like", "dislike", "laugh", "emphasize", "question"];
+var LEGACY_TAPBACK_LABELS = {
+  loved: "love",
+  liked: "like",
+  disliked: "dislike",
+  laughed: "laugh",
+  emphasized: "emphasize",
+  questioned: "question"
+};
 
 // Neutralize HTML/QML rich-text markup before handing dynamic text to
 // Omarchy-owned components (tooltips, etc.) whose internal Text format
@@ -111,6 +120,193 @@ function attachmentKind(att) {
   return "file";
 }
 
+function normalizeReaction(raw) {
+  if (typeof raw === "string") {
+    var trimmed = raw.trim();
+    if (trimmed === "")
+      return null;
+    var match = /^([A-Za-z]+)(?:\s+(\d+))?$/.exec(trimmed);
+    if (!match)
+      return null;
+    var legacyType = LEGACY_TAPBACK_LABELS[match[1].toLowerCase()] || match[1].toLowerCase();
+    if (TAPBACK_TYPES.indexOf(legacyType) < 0)
+      return null;
+    return {
+      type: legacyType,
+      count: Math.max(1, Math.min(99, Number(match[2]) || 1)),
+      fromMe: false,
+      senders: [],
+      emoji: ""
+    };
+  }
+  if (!raw || typeof raw !== "object")
+    return null;
+  var rtype = clampString(raw.type || "", 20).toLowerCase();
+  var emoji = clampString(raw.emoji || "", 16);
+  if (TAPBACK_TYPES.indexOf(rtype) < 0 && !(rtype === "emoji" && emoji !== ""))
+    return null;
+  var senders = [];
+  var rawSenders = Array.isArray(raw.senders) ? raw.senders : [];
+  for (var s = 0; s < rawSenders.length && senders.length < 12; s++) {
+    var name = clampString(rawSenders[s] || "", 60).trim();
+    if (name !== "")
+      senders.push(name);
+  }
+  return {
+    type: rtype,
+    count: Math.max(1, Math.min(99, Number(raw.count) || Math.max(1, senders.length))),
+    fromMe: raw.fromMe === true,
+    senders: senders,
+    emoji: rtype === "emoji" ? emoji : ""
+  };
+}
+
+function userReactionType(reactions) {
+  var list = Array.isArray(reactions) ? reactions : [];
+  for (var i = 0; i < list.length; i++) {
+    if (list[i] && list[i].fromMe === true && list[i].type)
+      return String(list[i].type);
+  }
+  return "";
+}
+
+function applyReactionChange(reactions, reactionType, remove, youLabel) {
+  var targetType = String(reactionType || "").toLowerCase();
+  if (TAPBACK_TYPES.indexOf(targetType) < 0)
+    return Array.isArray(reactions) ? reactions.slice() : [];
+  var meName = String(youLabel || "You");
+  var list = Array.isArray(reactions) ? reactions : [];
+  var next = [];
+  var foundTarget = false;
+
+  for (var i = 0; i < list.length; i++) {
+    var r = list[i];
+    if (!r || !r.type)
+      continue;
+    var senders = Array.isArray(r.senders) ? r.senders.slice() : [];
+    var count = Math.max(1, Number(r.count) || 1);
+    var fromMe = r.fromMe === true;
+
+    // Strip any existing "fromMe" contribution before applying the new state
+    if (fromMe) {
+      count = Math.max(0, count - 1);
+      fromMe = false;
+      var filtered = [];
+      for (var s = 0; s < senders.length; s++) {
+        if (senders[s] !== meName && senders[s] !== "You")
+          filtered.push(senders[s]);
+      }
+      senders = filtered;
+    }
+
+    if (r.type === targetType && !remove) {
+      foundTarget = true;
+      count += 1;
+      fromMe = true;
+      senders.unshift(meName);
+    }
+
+    if (count > 0) {
+      next.push({
+        type: r.type,
+        count: count,
+        fromMe: fromMe,
+        senders: senders.slice(0, 12),
+        emoji: r.emoji || ""
+      });
+    }
+  }
+
+  if (!remove && !foundTarget) {
+    next.push({
+      type: targetType,
+      count: 1,
+      fromMe: true,
+      senders: [meName],
+      emoji: ""
+    });
+  }
+
+  next.sort(function (a, b) {
+    var ai = TAPBACK_TYPES.indexOf(a.type);
+    var bi = TAPBACK_TYPES.indexOf(b.type);
+    if (ai < 0) ai = TAPBACK_TYPES.length;
+    if (bi < 0) bi = TAPBACK_TYPES.length;
+    if (ai !== bi) return ai - bi;
+    return String(a.emoji || "").localeCompare(String(b.emoji || ""));
+  });
+
+  return next.slice(0, 8);
+}
+
+function applyPendingReactions(messages, pendingReactions, chatGuid, nowMs, youLabel) {
+  var base = Array.isArray(messages) ? messages : [];
+  var list = Array.isArray(pendingReactions) ? pendingReactions : [];
+  if (list.length === 0)
+    return { messages: base, pendingReactions: [] };
+
+  var now = Number(nowMs) || Date.now();
+  var byGuid = {};
+  for (var m = 0; m < base.length; m++) {
+    if (base[m] && base[m].guid)
+      byGuid[base[m].guid] = base[m];
+  }
+
+  var kept = [];
+  var activeForGuid = {};
+  for (var i = 0; i < list.length; i++) {
+    var p = list[i];
+    if (!p || !p.messageGuid)
+      continue;
+    if (p.chatGuid !== chatGuid) {
+      kept.push(p);
+      continue;
+    }
+    var target = byGuid[p.messageGuid];
+    if (target) {
+      var serverMine = userReactionType(target.reactions);
+      var desiredMine = p.removed ? "" : p.reaction;
+      if (serverMine === desiredMine)
+        continue;
+    }
+    if (p.confirmed && (now - (Number(p.sentAtMs) || 0)) > 20000)
+      continue;
+    kept.push(p);
+    activeForGuid[p.messageGuid] = p;
+  }
+
+  var out = [];
+  for (var k = 0; k < base.length; k++) {
+    var msg = base[k];
+    var pend = msg && msg.guid ? activeForGuid[msg.guid] : null;
+    if (!pend) {
+      out.push(msg);
+      continue;
+    }
+    out.push({
+      guid: msg.guid,
+      text: msg.text,
+      isFromMe: msg.isFromMe,
+      dateMs: msg.dateMs,
+      senderName: msg.senderName,
+      attachments: msg.attachments,
+      reactions: applyReactionChange(msg.reactions, pend.reaction, pend.removed === true, youLabel),
+      pending: msg.pending === true
+    });
+  }
+  return { messages: out, pendingReactions: kept };
+}
+
+function formatReactionTooltip(reaction, label) {
+  var verb = String(label || "");
+  if (!reaction || typeof reaction !== "object")
+    return verb;
+  var senders = Array.isArray(reaction.senders) ? reaction.senders : [];
+  if (senders.length === 0)
+    return reaction.count > 1 ? (verb + " (" + reaction.count + ")") : verb;
+  return verb + ": " + senders.join(", ");
+}
+
 function parseMessages(raw) {
   var data = parseJson(raw);
   if (!data.ok) {
@@ -150,8 +346,11 @@ function parseMessages(raw) {
     }
     var reacts = [];
     var rawReacts = Array.isArray(m.reactions) ? m.reactions : [];
-    for (var r = 0; r < rawReacts.length && reacts.length < 6; r++)
-      reacts.push(clampString(rawReacts[r], 40));
+    for (var r = 0; r < rawReacts.length && reacts.length < 8; r++) {
+      var normReact = normalizeReaction(rawReacts[r]);
+      if (normReact)
+        reacts.push(normReact);
+    }
 
     out.push({
       guid: clampString(m.guid || ("m-" + i), 160),
