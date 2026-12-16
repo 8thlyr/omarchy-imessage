@@ -525,6 +525,72 @@ class BridgeTest(unittest.TestCase):
         rc3, chats_out2, _ = self.run_bridge("chats", "--limit", "10")
         self.assertEqual(chats_out2["chats"][0]["title"], "Bestie")
 
+    def test_send_video_and_markdown_files_and_picker_defaults(self) -> None:
+        # 1. File picker defaults to All files so .mp4, .md, etc. are visible on open
+        sys.path.insert(0, str(REPO_ROOT))
+        try:
+            import importlib.util
+            spec = importlib.util.spec_from_file_location("imessage_bridge_mod", str(BRIDGE))
+            assert spec and spec.loader
+            bridge_mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(bridge_mod)
+        finally:
+            if str(REPO_ROOT) in sys.path:
+                sys.path.remove(str(REPO_ROOT))
+
+        self.assertEqual(bridge_mod.ATTACHMENT_PORTAL_FILTERS[0], ("All files", [(0, "*")]))
+        self.assertTrue(bridge_mod.ATTACHMENT_ZENITY_FILTERS[0].startswith("--file-filter=All files | *"))
+        self.assertGreaterEqual(bridge_mod.MAX_UPLOAD_BYTES, 100 * 1024 * 1024)
+        self.assertEqual(bridge_mod.guess_mime_type("demo.mp4"), "video/mp4")
+        self.assertEqual(bridge_mod.guess_mime_type("notes.md"), "text/markdown")
+        self.assertEqual(bridge_mod.classify_attachment("demo.mp4", "video/mp4"), "video")
+        self.assertEqual(bridge_mod.classify_attachment("notes.md", "text/markdown"), "document")
+
+        # 2. Send an MP4 video attachment
+        mp4 = Path(self.tmp.name) / "Factobot.mp4"
+        mp4_bytes = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom"
+        mp4.write_bytes(mp4_bytes)
+        self.mock.requests.clear()
+
+        rc, out, _ = self.run_bridge("send", "iMessage;-;+16305550142", "--file", str(mp4))
+        self.assertEqual(rc, 0)
+        self.assertTrue(out["ok"])
+        att_reqs = [r for r in self.mock.requests if r["path"] == "/api/v1/message/attachment"]
+        self.assertEqual(len(att_reqs), 1)
+        self.assertIn(b'name="attachment"; filename="Factobot.mp4"', att_reqs[0]["body"])
+        self.assertIn(b"Content-Type: video/mp4", att_reqs[0]["body"])
+        self.assertIn(mp4_bytes, att_reqs[0]["body"])
+
+        # 3. Send a Markdown file attachment
+        md = Path(self.tmp.name) / "release notes.md"
+        md_bytes = b"# Release\n\n- MP4 video support\n"
+        md.write_bytes(md_bytes)
+        self.mock.requests.clear()
+
+        rc2, out2, _ = self.run_bridge("send", "iMessage;-;+16305550142", "--file", str(md))
+        self.assertEqual(rc2, 0)
+        self.assertTrue(out2["ok"])
+        att_reqs2 = [r for r in self.mock.requests if r["path"] == "/api/v1/message/attachment"]
+        self.assertEqual(len(att_reqs2), 1)
+        self.assertIn(b'name="attachment"; filename="release notes.md"', att_reqs2[0]["body"])
+        self.assertIn(b"Content-Type: text/markdown", att_reqs2[0]["body"])
+        self.assertIn(md_bytes, att_reqs2[0]["body"])
+
+        # 4. new-chat preview reflects video/doc instead of hardcoded [Image]
+        self.mock.requests.clear()
+        rc3, out3, _ = self.run_bridge("new-chat", "--to", "630-555-0142", "--file", str(mp4))
+        self.assertEqual(rc3, 0)
+        self.assertEqual(out3["chat"]["lastText"], "[Video]")
+
+        rc4, out4, _ = self.run_bridge("new-chat", "--to", "630-555-0142", "--file", str(md))
+        self.assertEqual(rc4, 0)
+        self.assertEqual(out4["chat"]["lastText"], "[release notes.md]")
+
+        # 5. Clipboard URI extraction handles both text/uri-list and gnome-copied-files
+        uri = mp4.as_uri()
+        self.assertEqual(bridge_mod._extract_file_uri(f"# comment\n{uri}\n"), str(mp4))
+        self.assertEqual(bridge_mod._extract_file_uri(f"copy\n{uri}\n"), str(mp4))
+
 
 if __name__ == "__main__":
     unittest.main()

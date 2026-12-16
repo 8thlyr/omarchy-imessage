@@ -34,6 +34,9 @@ Panel {
   readonly property string closeGlyph: "󰅖"
   readonly property string fileGlyph: "󰏢"
   readonly property string imageGlyph: "󰋩"
+  readonly property string videoGlyph: "󰕧"
+  readonly property string audioGlyph: "󰎇"
+  readonly property string docGlyph: "󰧮"
   readonly property string linkGlyph: "󰏌"
   readonly property string renameGlyph: "󰏫"
   readonly property string checkGlyph: "✓"
@@ -130,16 +133,27 @@ Panel {
 
   // --- error mapping -------------------------------------------------------
 
-  function errorMessage(code) {
+  function attachmentGlyph(att) {
+    var k = M.attachmentKind(att);
+    if (k === "video") return panel.videoGlyph;
+    if (k === "audio") return panel.audioGlyph;
+    if (k === "document") return panel.docGlyph;
+    if (k === "image") return panel.imageGlyph;
+    return panel.fileGlyph;
+  }
+
+  function errorMessage(code, detail) {
     var c = String(code || "network");
+    var d = String(detail || "").replace(/\s+/g, " ").trim().slice(0, 180);
     if (c === "config") return strings.t("error.config");
     if (c === "auth") return strings.t("error.auth");
     if (c === "timeout") return strings.t("error.timeout");
     if (c === "oversized") return strings.t("error.oversized");
     if (c === "unreadable") return strings.t("error.unreadable");
-    if (c === "file") return strings.t("error.file");
+    if (c === "file") return d !== "" ? d : strings.t("error.file");
     if (c === "picker") return strings.t("error.picker");
-    if (c === "newChat" || c === "args") return strings.t("error.newChat");
+    if (c === "newChat" || c === "args") return d !== "" ? d : strings.t("error.newChat");
+    if (c === "http") return d !== "" ? (strings.t("error.http") + " (" + d + ")") : strings.t("error.http");
     return strings.t("error.network");
   }
 
@@ -193,7 +207,7 @@ Panel {
       return;
     }
     if (!parsed.ok) {
-      panel.errorText = panel.errorMessage(parsed.error);
+      panel.errorText = panel.errorMessage(parsed.error, parsed.detail);
       return;
     }
     panel.errorText = "";
@@ -416,7 +430,7 @@ Panel {
       return;
     }
     if (!parsed.ok) {
-      panel.errorText = panel.errorMessage(parsed.error);
+      panel.errorText = panel.errorMessage(parsed.error, parsed.detail);
       return;
     }
     if (!panel.activeChat || parsed.chatGuid !== panel.activeChat.guid)
@@ -532,6 +546,8 @@ Panel {
       filePath: filePath,
       fileName: fileObj ? String(fileObj.name || "attachment") : "",
       fileSize: fileObj ? (Number(fileObj.size) || 0) : 0,
+      fileMime: fileObj ? String(fileObj.mimeType || "") : "",
+      fileKind: fileObj ? M.attachmentKind(fileObj) : "file",
       isImage: fileObj ? (fileObj.isImage === true) : false,
       sentAtMs: now,
       dateMs: now,
@@ -923,7 +939,7 @@ Panel {
 
   Timer {
     id: sendTimeout
-    interval: 65 * 1000
+    interval: 125 * 1000
     onTriggered: {
       if (!panel.sending)
         return;
@@ -1000,6 +1016,7 @@ Panel {
       panel._activeSend = null;
       var ok = false;
       var errCode = "send";
+      var errDetail = "";
       var guids = [];
       var dateMs = 0;
       try {
@@ -1008,8 +1025,11 @@ Panel {
         if (ok) {
           guids = Array.isArray(parsed.guids) ? parsed.guids : [];
           dateMs = Number(parsed.dateMs) || 0;
-        } else if (parsed.error) {
-          errCode = parsed.error;
+        } else {
+          if (parsed.error)
+            errCode = parsed.error;
+          if (parsed.detail)
+            errDetail = String(parsed.detail);
         }
       } catch (_e) {
         ok = false;
@@ -1034,7 +1054,7 @@ Panel {
           if (panel.stagedFile === null && active.stagedFile)
             panel.stagedFile = active.stagedFile;
         }
-        panel.errorText = errCode === "send" ? strings.t("error.send") : panel.errorMessage(errCode);
+        panel.errorText = errCode === "send" ? strings.t("error.send") : panel.errorMessage(errCode, errDetail);
       }
     }
   }
@@ -1082,7 +1102,8 @@ Panel {
         panel.openChat(parsed.chat);
       } else {
         var code = parsed && parsed.error ? parsed.error : "newChat";
-        panel.errorText = panel.errorMessage(code);
+        var detail = parsed && parsed.detail ? String(parsed.detail) : "";
+        panel.errorText = panel.errorMessage(code, detail);
       }
     }
   }
@@ -1106,7 +1127,7 @@ Panel {
             contactsProcess.running = true;
           }
         } else if (!parsed.cancelled && parsed.error) {
-          panel.errorText = panel.errorMessage(parsed.error);
+          panel.errorText = panel.errorMessage(parsed.error, parsed.detail);
         }
       } catch (_e) {
         if (exitCode !== 0)
@@ -1132,11 +1153,13 @@ Panel {
             path: String(parsed.path),
             name: String(parsed.name || "attachment"),
             size: Number(parsed.size) || 0,
+            mimeType: String(parsed.mimeType || ""),
+            kind: M.attachmentKind(parsed),
             isImage: parsed.isImage === true
           };
           panel.errorText = "";
         } else if (!parsed.cancelled && parsed.error) {
-          panel.errorText = panel.errorMessage(parsed.error);
+          panel.errorText = panel.errorMessage(parsed.error, parsed.detail);
         }
       } catch (_e) {
         // Cancelled or empty
@@ -1163,13 +1186,15 @@ Panel {
             path: String(parsed.path),
             name: String(parsed.name || "clipboard.png"),
             size: Number(parsed.size) || 0,
+            mimeType: String(parsed.mimeType || ""),
+            kind: M.attachmentKind(parsed),
             isImage: parsed.isImage === true
           };
           panel.errorText = "";
-        } else if (parsed.reason === "no-image") {
+        } else if (parsed.reason === "no-file" || parsed.reason === "no-image") {
           panel.showNotice(strings.t("status.noClipboardImage"));
         } else if (parsed.error) {
-          panel.errorText = panel.errorMessage(parsed.error);
+          panel.errorText = panel.errorMessage(parsed.error, parsed.detail);
         }
       } catch (_e) {
         panel.showNotice(strings.t("status.noClipboardImage"));
@@ -1623,7 +1648,7 @@ Panel {
 
               Text {
                 visible: panel.stagedFile !== null && !panel.stagedFile.isImage
-                text: panel.fileGlyph
+                text: panel.attachmentGlyph(panel.stagedFile)
                 textFormat: Text.PlainText
                 color: panel.accent
                 font.family: panel.fontFamily
@@ -1968,7 +1993,7 @@ Panel {
 
               Text {
                 visible: panel.stagedFile !== null && !panel.stagedFile.isImage
-                text: panel.fileGlyph
+                text: panel.attachmentGlyph(panel.stagedFile)
                 textFormat: Text.PlainText
                 color: panel.accent
                 font.family: panel.fontFamily
@@ -2286,10 +2311,10 @@ Panel {
 
               implicitWidth: hasThumb
                 ? thumbBoxW
-                : (isLoadingImg ? Math.min(bubble.innerMaxW, Style.space(170)) : Math.min(bubble.innerMaxW, Math.max(Style.space(60), attFileRow.implicitWidth)))
+                : (isLoadingImg ? Math.min(bubble.innerMaxW, Style.space(170)) : Math.min(bubble.innerMaxW, Math.max(Style.space(80), attFileCard.implicitWidth)))
               implicitHeight: hasThumb
                 ? thumbBoxH
-                : (isLoadingImg ? Style.space(84) : Math.max(Style.space(20), attFileRow.implicitHeight))
+                : (isLoadingImg ? Style.space(84) : Math.max(Style.space(28), attFileCard.implicitHeight))
               Layout.preferredWidth: implicitWidth
               Layout.preferredHeight: implicitHeight
               Layout.maximumWidth: bubble.innerMaxW
@@ -2355,33 +2380,61 @@ Panel {
                 }
               }
 
-              RowLayout {
-                id: attFileRow
+              Rectangle {
+                id: attFileCard
 
                 visible: !attItem.hasThumb && !attItem.isLoadingImg
                 width: attItem.width
-                anchors.verticalCenter: parent.verticalCenter
-                spacing: Style.space(6)
+                implicitWidth: Math.min(bubble.innerMaxW, attFileRow.implicitWidth + Style.space(16))
+                implicitHeight: attFileRow.implicitHeight + Style.space(10)
+                height: implicitHeight
+                radius: Math.max(Style.space(4), Style.cornerRadius - 2)
+                color: Qt.rgba(panel.foreground.r, panel.foreground.g, panel.foreground.b, 0.08)
 
-                Text {
-                  text: panel.fileGlyph
-                  textFormat: Text.PlainText
-                  color: panel.accent
-                  font.family: panel.fontFamily
-                  font.pixelSize: Style.font.body
-                  Layout.alignment: Qt.AlignVCenter
-                }
+                RowLayout {
+                  id: attFileRow
 
-                Text {
-                  Layout.fillWidth: true
-                  Layout.maximumWidth: Math.max(Style.space(40), bubble.innerMaxW - Style.space(26))
-                  text: String(attItem.modelData.name || "attachment")
-                  textFormat: Text.PlainText
-                  color: panel.foreground
-                  font.family: panel.fontFamily
-                  font.pixelSize: Style.font.body
-                  elide: Text.ElideMiddle
-                  maximumLineCount: 1
+                  anchors.left: parent.left
+                  anchors.right: parent.right
+                  anchors.verticalCenter: parent.verticalCenter
+                  anchors.leftMargin: Style.space(8)
+                  anchors.rightMargin: Style.space(8)
+                  spacing: Style.space(8)
+
+                  Text {
+                    text: panel.attachmentGlyph(attItem.modelData)
+                    textFormat: Text.PlainText
+                    color: panel.accent
+                    font.family: panel.fontFamily
+                    font.pixelSize: Style.font.title
+                    Layout.alignment: Qt.AlignVCenter
+                  }
+
+                  ColumnLayout {
+                    Layout.fillWidth: true
+                    spacing: 0
+
+                    Text {
+                      Layout.fillWidth: true
+                      Layout.maximumWidth: Math.max(Style.space(48), bubble.innerMaxW - Style.space(46))
+                      text: String(attItem.modelData.name || "attachment")
+                      textFormat: Text.PlainText
+                      color: panel.foreground
+                      font.family: panel.fontFamily
+                      font.pixelSize: Style.font.body
+                      elide: Text.ElideMiddle
+                      maximumLineCount: 1
+                    }
+
+                    Text {
+                      visible: Number(attItem.modelData.totalBytes) > 0
+                      text: M.formatBytes(attItem.modelData.totalBytes)
+                      textFormat: Text.PlainText
+                      color: panel.dim
+                      font.family: panel.fontFamily
+                      font.pixelSize: Style.font.caption
+                    }
+                  }
                 }
               }
 
