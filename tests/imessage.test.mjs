@@ -71,7 +71,10 @@ test("parseMessages keeps attachments and reactions bounded", () => {
           { guid: "a2", name: "clip.mp4", mimeType: "video/mp4", totalBytes: 11065177, isImage: false, thumbPath: "" },
           { guid: "a3", name: "notes.md", mimeType: "text/markdown", totalBytes: 2048, isImage: false, thumbPath: "" }
         ],
-        reactions: ["Loved", "Laughed 2"]
+        reactions: [
+          { type: "love", count: 1, fromMe: true, senders: ["You"] },
+          "Laughed 2"
+        ]
       }
     ]
   });
@@ -82,7 +85,56 @@ test("parseMessages keeps attachments and reactions bounded", () => {
   assert.equal(parsed.messages[0].attachments[0].kind, "image");
   assert.equal(parsed.messages[0].attachments[1].kind, "video");
   assert.equal(parsed.messages[0].attachments[2].kind, "document");
-  assert.equal(parsed.messages[0].reactions[0], "Loved");
+  assert.equal(parsed.messages[0].reactions.length, 2);
+  assert.deepEqual(
+    { ...parsed.messages[0].reactions[0], senders: Array.from(parsed.messages[0].reactions[0].senders) },
+    { type: "love", count: 1, fromMe: true, senders: ["You"], emoji: "" }
+  );
+  assert.equal(parsed.messages[0].reactions[1].type, "laugh");
+  assert.equal(parsed.messages[0].reactions[1].count, 2);
+});
+
+test("applyReactionChange and applyPendingReactions toggle, switch, and reconcile Tapbacks", () => {
+  const base = [{ type: "like", count: 1, fromMe: false, senders: ["Noah"], emoji: "" }];
+
+  // Add own like onto existing like from Noah -> count 2, You first
+  const added = Array.from(M.applyReactionChange(base, "like", false, "You"));
+  assert.equal(added.length, 1);
+  assert.equal(added[0].type, "like");
+  assert.equal(added[0].count, 2);
+  assert.equal(added[0].fromMe, true);
+  assert.deepEqual(Array.from(added[0].senders), ["You", "Noah"]);
+
+  // Switch own reaction from like to love -> Noah's like remains, You moved to love
+  const switched = Array.from(M.applyReactionChange(added, "love", false, "You"));
+  assert.equal(switched.length, 2);
+  assert.equal(switched[0].type, "love");
+  assert.equal(switched[0].fromMe, true);
+  assert.equal(switched[1].type, "like");
+  assert.equal(switched[1].count, 1);
+  assert.equal(switched[1].fromMe, false);
+  assert.deepEqual(Array.from(switched[1].senders), ["Noah"]);
+
+  // Remove own love -> only Noah's like remains
+  const removed = Array.from(M.applyReactionChange(switched, "love", true, "You"));
+  assert.equal(removed.length, 1);
+  assert.equal(removed[0].type, "like");
+  assert.equal(removed[0].fromMe, false);
+
+  // Optimistic pending reaction reconciles cleanly once server reflects it
+  const now = 1797300020000;
+  const serverBefore = [{ guid: "m1", text: "Hi", isFromMe: false, dateMs: now, senderName: "Noah", attachments: [], reactions: base }];
+  const pending = [{ localId: "r1", chatGuid: "c1", messageGuid: "m1", reaction: "like", removed: false, sentAtMs: now, confirmed: true }];
+  const overlay = M.applyPendingReactions(serverBefore, pending, "c1", now + 500, "You");
+  assert.equal(overlay.messages[0].reactions[0].count, 2);
+  assert.equal(overlay.messages[0].reactions[0].fromMe, true);
+  assert.equal(overlay.pendingReactions.length, 1);
+
+  const serverAfter = [{ guid: "m1", text: "Hi", isFromMe: false, dateMs: now, senderName: "Noah", attachments: [], reactions: added }];
+  const reconciled = M.applyPendingReactions(serverAfter, pending, "c1", now + 1000, "You");
+  assert.equal(reconciled.pendingReactions.length, 0);
+
+  assert.equal(M.formatReactionTooltip(added[0], "Liked"), "Liked: You, Noah");
 });
 
 test("attachmentKind classifies images, videos, audio, documents, and generic files", () => {
@@ -240,6 +292,26 @@ test("IMessage.qml safety audit: PlainText on every Text, neutralized tooltips, 
       expr.includes("M.neutralize(") || expr.includes("panel.barTooltip"),
       `Un-neutralized tooltipText: ${expr}`
     );
+  }
+
+  // Every PanelToolTip { ... } block must neutralize its text binding
+  const panelTips = [...qml.matchAll(/\bPanelToolTip\s*\{/g)];
+  for (const match of panelTips) {
+    const start = match.index;
+    let depth = 0;
+    let end = start;
+    for (let i = start; i < qml.length; i++) {
+      if (qml[i] === "{") depth++;
+      else if (qml[i] === "}") {
+        depth--;
+        if (depth === 0) {
+          end = i;
+          break;
+        }
+      }
+    }
+    const block = qml.slice(start, end + 1);
+    assert.match(block, /text:\s*M\.neutralize\(/, `Un-neutralized PanelToolTip in:\n${block}`);
   }
 
   // Never invoke a shell from QML

@@ -194,6 +194,8 @@ class MockBlueBubbles:
                     self._send_json({"status": 200, "data": {"guid": "sent-txt-1"}})
                 elif parsed.path == "/api/v1/message/attachment":
                     self._send_json({"status": 200, "data": {"guid": "sent-att-1"}})
+                elif parsed.path == "/api/v1/message/react":
+                    self._send_json({"status": 200, "data": {"guid": "sent-react-1", "dateCreated": 1797300999000}})
                 else:
                     self._send_json({"status": 404}, status=404)
 
@@ -284,7 +286,10 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(msgs[0]["guid"], "m-me")  # oldest first
         self.assertEqual(msgs[1]["guid"], "m-img")
         self.assertEqual(msgs[1]["text"], "Look at this")
-        self.assertEqual(msgs[1]["reactions"], ["Laughed"])
+        self.assertEqual(
+            msgs[1]["reactions"],
+            [{"type": "laugh", "count": 1, "fromMe": False, "senders": ["(630) 555-0142"]}],
+        )
         # pluginPayloadAttachment filtered out; uncached thumbPath is empty on first load
         self.assertEqual(len(msgs[1]["attachments"]), 1)
         self.assertEqual(msgs[1]["attachments"][0]["thumbPath"], "")
@@ -590,6 +595,134 @@ class BridgeTest(unittest.TestCase):
         uri = mp4.as_uri()
         self.assertEqual(bridge_mod._extract_file_uri(f"# comment\n{uri}\n"), str(mp4))
         self.assertEqual(bridge_mod._extract_file_uri(f"copy\n{uri}\n"), str(mp4))
+
+    def test_tapback_reconciliation_and_react_endpoint(self) -> None:
+        # Name the two group participants so sender names appear cleanly
+        self.run_bridge("set-alias", "+18475550101", "Noah")
+        self.run_bridge("set-alias", "+18475550102", "Sam")
+
+        # Messages returned DESC (newest first):
+        # - Sam liked m-base, then switched to love, then removed love (net: none)
+        # - Noah liked m-base via integer code 2001 (net: like)
+        # - Me laughed at m-base, then switched to like (net: like, fromMe=True)
+        self.mock.messages_data = [
+            {
+                "guid": "r-5",
+                "text": "Removed a heart",
+                "isFromMe": False,
+                "dateCreated": 1797300050000,
+                "associatedMessageType": "-love",
+                "associatedMessageGuid": "p:0/m-base",
+                "handle": {"address": "+18475550102"},
+                "attachments": [],
+            },
+            {
+                "guid": "r-4",
+                "text": "Liked",
+                "isFromMe": True,
+                "dateCreated": 1797300040000,
+                "associatedMessageType": "like",
+                "associatedMessageGuid": "p:0/m-base",
+                "handle": {"address": "+18475550101"},
+                "attachments": [],
+            },
+            {
+                "guid": "r-3",
+                "text": "Loved",
+                "isFromMe": False,
+                "dateCreated": 1797300030000,
+                "associatedMessageType": "love",
+                "associatedMessageGuid": "p:0/m-base",
+                "handle": {"address": "+18475550102"},
+                "attachments": [],
+            },
+            {
+                "guid": "r-2",
+                "text": "Liked",
+                "isFromMe": False,
+                "dateCreated": 1797300020000,
+                "associatedMessageType": 2001,
+                "associatedMessageGuid": "bp:m-base",
+                "handle": {"address": "+18475550101"},
+                "attachments": [],
+            },
+            {
+                "guid": "r-1",
+                "text": "Laughed",
+                "isFromMe": True,
+                "dateCreated": 1797300010000,
+                "associatedMessageType": "laugh",
+                "associatedMessageGuid": "p:0/m-base",
+                "handle": {"address": "+18475550101"},
+                "attachments": [],
+            },
+            {
+                "guid": "r-0",
+                "text": "Liked",
+                "isFromMe": False,
+                "dateCreated": 1797300005000,
+                "associatedMessageType": "like",
+                "associatedMessageGuid": "p:0/m-base",
+                "handle": {"address": "+18475550102"},
+                "attachments": [],
+            },
+            {
+                "guid": "m-base",
+                "text": "Dinner at 7?",
+                "isFromMe": False,
+                "dateCreated": 1797300000000,
+                "associatedMessageType": None,
+                "associatedMessageGuid": None,
+                "handle": {"address": "+18475550101"},
+                "attachments": [],
+            },
+        ]
+
+        rc, out, _ = self.run_bridge("messages", "iMessage;+;chat999", "--limit", "20")
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(out["messages"]), 1)
+        self.assertEqual(
+            out["messages"][0]["reactions"],
+            [{"type": "like", "count": 2, "fromMe": True, "senders": ["You", "Noah"]}],
+        )
+
+        # Send a classic Tapback
+        self.mock.requests.clear()
+        rc2, out2, _ = self.run_bridge("react", "iMessage;+;chat999", "m-base", "love")
+        self.assertEqual(rc2, 0)
+        self.assertTrue(out2["ok"])
+        self.assertEqual(out2["reaction"], "love")
+        self.assertFalse(out2["removed"])
+        react_reqs = [r for r in self.mock.requests if r["path"] == "/api/v1/message/react"]
+        self.assertEqual(len(react_reqs), 1)
+        body = json.loads(react_reqs[0]["body"].decode("utf-8"))
+        self.assertEqual(
+            body,
+            {
+                "chatGuid": "iMessage;+;chat999",
+                "selectedMessageGuid": "m-base",
+                "reaction": "love",
+                "partIndex": 0,
+            },
+        )
+
+        # Remove a Tapback via --remove
+        self.mock.requests.clear()
+        rc3, out3, _ = self.run_bridge("react", "iMessage;+;chat999", "m-base", "love", "--remove", "--part-index", "1")
+        self.assertEqual(rc3, 0)
+        self.assertTrue(out3["ok"])
+        self.assertTrue(out3["removed"])
+        body3 = json.loads([r for r in self.mock.requests if r["path"] == "/api/v1/message/react"][0]["body"].decode("utf-8"))
+        self.assertEqual(body3["reaction"], "-love")
+        self.assertEqual(body3["partIndex"], 1)
+
+        # Unsupported reaction fails cleanly without calling server
+        self.mock.requests.clear()
+        rc4, out4, _ = self.run_bridge("react", "iMessage;+;chat999", "m-base", "bogus")
+        self.assertNotEqual(rc4, 0)
+        self.assertFalse(out4["ok"])
+        self.assertEqual(out4["error"], "args")
+        self.assertEqual(len(self.mock.requests), 0)
 
 
 if __name__ == "__main__":

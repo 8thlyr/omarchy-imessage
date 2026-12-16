@@ -150,6 +150,8 @@ ATTACHMENT_ZENITY_FILTERS: list[str] = [
     "--file-filter=Documents & Text | *.md *.markdown *.txt *.pdf *.doc *.docx *.csv *.json *.yaml *.yml *.rtf *.log *.zip",
 ]
 
+TAPBACK_ORDER = ("love", "like", "dislike", "laugh", "emphasize", "question")
+
 TAPBACK_LABELS = {
     "love": "Loved",
     "like": "Liked",
@@ -158,6 +160,63 @@ TAPBACK_LABELS = {
     "emphasize": "Emphasized",
     "question": "Questioned",
 }
+
+TAPBACK_INT_MAP = {
+    2000: ("love", False),
+    2001: ("like", False),
+    2002: ("dislike", False),
+    2003: ("laugh", False),
+    2004: ("emphasize", False),
+    2005: ("question", False),
+    2006: ("emoji", False),
+    3000: ("love", True),
+    3001: ("like", True),
+    3002: ("dislike", True),
+    3003: ("laugh", True),
+    3004: ("emphasize", True),
+    3005: ("question", True),
+    3006: ("emoji", True),
+}
+
+
+def parse_tapback_type(raw_type: Any, raw_emoji: Any = None) -> tuple[str, bool, str] | None:
+    """Return (type, is_remove, emoji) for a BlueBubbles associatedMessageType."""
+    if raw_type is None or raw_type == "":
+        return None
+    emoji = clean_text(raw_emoji)[:16] if raw_emoji else ""
+    if isinstance(raw_type, int):
+        mapped = TAPBACK_INT_MAP.get(raw_type)
+        if not mapped:
+            return None
+        base, is_remove = mapped
+        if base == "emoji" and not emoji and not is_remove:
+            return None
+        return base, is_remove, emoji
+
+    s = str(raw_type).strip().lower()
+    if not s:
+        return None
+    if s.lstrip("-").isdigit():
+        try:
+            mapped = TAPBACK_INT_MAP.get(int(s))
+        except ValueError:
+            mapped = None
+        if mapped:
+            base, is_remove = mapped
+            if base == "emoji" and not emoji and not is_remove:
+                return None
+            return base, is_remove, emoji
+        return None
+
+    is_remove = s.startswith("-")
+    base = s[1:] if is_remove else s
+    if base in TAPBACK_LABELS:
+        return base, is_remove, ""
+    if base == "emoji":
+        if not emoji and not is_remove:
+            return None
+        return "emoji", is_remove, emoji
+    return None
 
 
 def emit(payload: dict[str, Any], code: int = 0) -> None:
@@ -825,7 +884,7 @@ def cmd_messages(args: argparse.Namespace) -> None:
         "/api/v1/message/query",
         json_body={
             "chatGuid": chat_guid,
-            "limit": limit + 15,
+            "limit": limit + 30,
             "offset": 0,
             "sort": "DESC",
             "with": ["attachment", "handle"],
@@ -835,7 +894,7 @@ def cmd_messages(args: argparse.Namespace) -> None:
     raw_rows = [r for r in (res.get("data") or []) if isinstance(r, dict)]
 
     # Separate tapbacks/reactions from normal messages
-    reactions_by_target: dict[str, dict[str, int]] = {}
+    tapback_rows: list[dict[str, Any]] = []
     normal_rows: list[dict[str, Any]] = []
     max_date = 0
 
@@ -843,20 +902,48 @@ def cmd_messages(args: argparse.Namespace) -> None:
         date_ms = int(row.get("dateCreated") or 0)
         if date_ms > max_date:
             max_date = date_ms
-        assoc_type = row.get("associatedMessageType")
-        if assoc_type:
-            assoc_guid = str(row.get("associatedMessageGuid") or "")
-            target = re.sub(r"^(?:p:\d+/|bp:)", "", assoc_guid)
-            t = str(assoc_type).lower()
-            if target and not t.startswith("-"):
-                label = TAPBACK_LABELS.get(t)
-                if label:
-                    bucket = reactions_by_target.setdefault(target, {})
-                    bucket[label] = bucket.get(label, 0) + 1
+        if row.get("associatedMessageType"):
+            tapback_rows.append(row)
             continue
         if row.get("isSystemMessage"):
             continue
         normal_rows.append(row)
+
+    # Reconcile tapbacks chronologically (oldest -> newest) per (target, sender)
+    # so removals (-like) and reaction switches accurately reflect latest state.
+    active_by_target: dict[str, dict[str, dict[str, Any]]] = {}
+    for row in reversed(tapback_rows):
+        parsed = parse_tapback_type(row.get("associatedMessageType"), row.get("associatedMessageEmoji"))
+        if not parsed:
+            continue
+        base_type, is_remove, emoji = parsed
+        assoc_guid = str(row.get("associatedMessageGuid") or "")
+        target = re.sub(r"^(?:p:\d+/|bp:)", "", assoc_guid).strip()
+        if not target:
+            continue
+        is_from_me = bool(row.get("isFromMe"))
+        handle_obj = row.get("handle") if isinstance(row.get("handle"), dict) else {}
+        sender_addr = str(handle_obj.get("address") or "").strip()
+        if is_from_me:
+            sender_key = "me"
+            sender_display = "You"
+        else:
+            norm_addr = normalize_handle(sender_addr)
+            sender_key = norm_addr or f"id:{row.get('handleId') or 'unknown'}"
+            sender_display = resolve_name(sender_addr, contacts) if sender_addr else "Someone"
+
+        bucket = active_by_target.setdefault(target, {})
+        if is_remove:
+            cur = bucket.get(sender_key)
+            if cur and cur["type"] == base_type and (not emoji or cur.get("emoji") == emoji):
+                bucket.pop(sender_key, None)
+        else:
+            bucket[sender_key] = {
+                "type": base_type,
+                "emoji": emoji,
+                "sender": sender_display[:60],
+                "fromMe": is_from_me,
+            }
 
     # Keep latest `limit` messages, ordered oldest -> newest
     normal_rows = list(reversed(normal_rows[:limit]))
@@ -901,11 +988,34 @@ def cmd_messages(args: argparse.Namespace) -> None:
         if not text and not atts_out:
             continue
 
-        reacts = reactions_by_target.get(guid) or {}
-        react_list = [
-            f"{label} {cnt}" if cnt > 1 else label
-            for label, cnt in reacts.items()
-        ]
+        by_sender = active_by_target.get(guid) or {}
+        grouped: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        for entry in by_sender.values():
+            key = (entry["type"], entry.get("emoji") or "")
+            grouped.setdefault(key, []).append(entry)
+
+        def _react_sort_key(item: tuple[tuple[str, str], list[dict[str, Any]]]) -> tuple[int, str]:
+            rtype, remoji = item[0]
+            try:
+                return (TAPBACK_ORDER.index(rtype), remoji)
+            except ValueError:
+                return (len(TAPBACK_ORDER), remoji)
+
+        react_list: list[dict[str, Any]] = []
+        for (rtype, remoji), entries in sorted(grouped.items(), key=_react_sort_key):
+            ordered_senders = [
+                e["sender"]
+                for e in sorted(entries, key=lambda x: (not x["fromMe"], x["sender"].lower()))
+            ][:12]
+            item_out: dict[str, Any] = {
+                "type": rtype,
+                "count": len(entries),
+                "fromMe": any(e["fromMe"] for e in entries),
+                "senders": ordered_senders,
+            }
+            if remoji:
+                item_out["emoji"] = remoji
+            react_list.append(item_out)
 
         messages_out.append({
             "guid": guid,
@@ -1079,6 +1189,60 @@ def cmd_send(args: argparse.Namespace) -> None:
         sent_date_ms = max(sent_date_ms, int(txt_data.get("dateCreated") or 0))
 
     emit({"ok": True, "guids": sent_guids, "dateMs": sent_date_ms or int(time.time() * 1000)})
+
+
+def send_reaction_request(
+    base_url: str,
+    password: str,
+    chat_guid: str,
+    message_guid: str,
+    reaction: str,
+    part_index: int = 0,
+) -> dict[str, Any]:
+    return bb_json(
+        base_url,
+        password,
+        "POST",
+        "/api/v1/message/react",
+        json_body={
+            "chatGuid": chat_guid,
+            "selectedMessageGuid": message_guid,
+            "reaction": reaction,
+            "partIndex": max(0, int(part_index)),
+        },
+        timeout=30,
+    )
+
+
+def cmd_react(args: argparse.Namespace) -> None:
+    base_url, password = load_config()
+    chat_guid = (args.chat_guid or "").strip()
+    message_guid = (args.message_guid or "").strip()
+    raw_reaction = (args.reaction or "").strip().lower()
+    part_index = max(0, int(args.part_index or 0))
+
+    if not chat_guid:
+        fail("args", "Missing chat_guid")
+    if not message_guid:
+        fail("args", "Missing message_guid")
+
+    is_remove = bool(args.remove) or raw_reaction.startswith("-")
+    base_type = raw_reaction[1:] if raw_reaction.startswith("-") else raw_reaction
+    if base_type not in TAPBACK_ORDER:
+        fail("args", f"Unsupported reaction: {raw_reaction}")
+
+    api_reaction = f"-{base_type}" if is_remove else base_type
+    res = send_reaction_request(base_url, password, chat_guid, message_guid, api_reaction, part_index)
+    data = res.get("data") if isinstance(res.get("data"), dict) else {}
+    emit({
+        "ok": True,
+        "chatGuid": chat_guid,
+        "messageGuid": message_guid,
+        "reaction": base_type,
+        "removed": is_remove,
+        "guid": str(data.get("guid") or ""),
+        "dateMs": int(data.get("dateCreated") or 0) or int(time.time() * 1000),
+    })
 
 
 def parse_recipient_addresses(raw: str) -> list[str]:
@@ -1763,6 +1927,14 @@ def main(argv: list[str] | None = None) -> None:
     p_send.add_argument("--text", default="")
     p_send.add_argument("--file", default="")
     p_send.set_defaults(func=cmd_send)
+
+    p_react = sub.add_parser("react")
+    p_react.add_argument("chat_guid")
+    p_react.add_argument("message_guid")
+    p_react.add_argument("reaction")
+    p_react.add_argument("--remove", action="store_true")
+    p_react.add_argument("--part-index", type=int, default=0)
+    p_react.set_defaults(func=cmd_react)
 
     p_new = sub.add_parser("new-chat")
     p_new.add_argument("--to", required=True)
