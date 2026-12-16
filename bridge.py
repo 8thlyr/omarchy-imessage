@@ -47,11 +47,12 @@ CLIPBOARD_DIR = CACHE_DIR / "clipboard"
 CONTACTS_TTL_SEC = 3600
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 MAX_THUMB_BYTES = 10 * 1024 * 1024
-MAX_UPLOAD_BYTES = 25 * 1024 * 1024
+MAX_UPLOAD_BYTES = 100 * 1024 * 1024
 MAX_VCARD_BYTES = 20 * 1024 * 1024
-MAX_DOWNLOAD_BYTES = 50 * 1024 * 1024
+MAX_DOWNLOAD_BYTES = 100 * 1024 * 1024
 HTTP_TIMEOUT_SEC = 15
-UPLOAD_TIMEOUT_SEC = 60
+UPLOAD_TIMEOUT_SEC = 120
+DOWNLOAD_TIMEOUT_SEC = 60
 
 IMAGE_MIMES = {
     "image/png": ".png",
@@ -63,6 +64,91 @@ IMAGE_MIMES = {
     "image/heif": ".heif",
     "image/bmp": ".bmp",
 }
+
+EXTRA_MIMES = {
+    ".md": "text/markdown",
+    ".markdown": "text/markdown",
+    ".mp4": "video/mp4",
+    ".m4v": "video/mp4",
+    ".mov": "video/quicktime",
+    ".webm": "video/webm",
+    ".mkv": "video/x-matroska",
+    ".avi": "video/x-msvideo",
+    ".heic": "image/heic",
+    ".heif": "image/heif",
+    ".webp": "image/webp",
+    ".m4a": "audio/mp4",
+    ".mp3": "audio/mpeg",
+    ".wav": "audio/wav",
+    ".ogg": "audio/ogg",
+    ".opus": "audio/opus",
+    ".flac": "audio/flac",
+    ".pdf": "application/pdf",
+    ".json": "application/json",
+    ".yaml": "application/yaml",
+    ".yml": "application/yaml",
+    ".toml": "application/toml",
+    ".csv": "text/csv",
+    ".txt": "text/plain",
+    ".log": "text/plain",
+}
+
+IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp", ".gif", ".heic", ".heif", ".bmp")
+VIDEO_EXTS = (".mp4", ".mov", ".m4v", ".webm", ".mkv", ".avi", ".3gp", ".ogv")
+AUDIO_EXTS = (".m4a", ".mp3", ".wav", ".ogg", ".opus", ".flac", ".aac", ".caf")
+DOC_EXTS = (
+    ".md", ".markdown", ".txt", ".pdf", ".doc", ".docx", ".rtf",
+    ".csv", ".tsv", ".json", ".yaml", ".yml", ".toml", ".xml",
+    ".html", ".htm", ".log", ".org", ".rst", ".tex", ".xls", ".xlsx",
+    ".ppt", ".pptx",
+)
+
+ATTACHMENT_PORTAL_FILTERS: list[tuple[str, list[tuple[int, str]]]] = [
+    ("All files", [(0, "*")]),
+    (
+        "Images & Videos",
+        [
+            (0, "*.png"), (0, "*.jpg"), (0, "*.jpeg"), (0, "*.webp"),
+            (0, "*.gif"), (0, "*.heic"), (0, "*.heif"), (0, "*.bmp"),
+            (0, "*.mp4"), (0, "*.mov"), (0, "*.m4v"), (0, "*.webm"),
+            (0, "*.mkv"), (0, "*.avi"),
+            (0, "*.PNG"), (0, "*.JPG"), (0, "*.JPEG"), (0, "*.HEIC"),
+            (0, "*.MP4"), (0, "*.MOV"),
+        ],
+    ),
+    (
+        "Videos",
+        [
+            (0, "*.mp4"), (0, "*.mov"), (0, "*.m4v"), (0, "*.webm"),
+            (0, "*.mkv"), (0, "*.avi"), (0, "*.MP4"), (0, "*.MOV"),
+        ],
+    ),
+    (
+        "Images",
+        [
+            (0, "*.png"), (0, "*.jpg"), (0, "*.jpeg"), (0, "*.webp"),
+            (0, "*.gif"), (0, "*.heic"), (0, "*.heif"), (0, "*.bmp"),
+            (0, "*.PNG"), (0, "*.JPG"), (0, "*.JPEG"), (0, "*.HEIC"),
+        ],
+    ),
+    (
+        "Documents & Text",
+        [
+            (0, "*.md"), (0, "*.markdown"), (0, "*.txt"), (0, "*.pdf"),
+            (0, "*.doc"), (0, "*.docx"), (0, "*.csv"), (0, "*.json"),
+            (0, "*.yaml"), (0, "*.yml"), (0, "*.rtf"), (0, "*.log"),
+            (0, "*.html"), (0, "*.zip"), (0, "*.MD"), (0, "*.PDF"),
+        ],
+    ),
+]
+
+ATTACHMENT_ZENITY_FILTERS: list[str] = [
+    "--file-filter=All files | *",
+    "--file-filter=Images & Videos | *.png *.jpg *.jpeg *.webp *.gif *.heic *.mp4 *.mov *.m4v *.webm *.mkv *.avi",
+    "--file-filter=Videos | *.mp4 *.mov *.m4v *.webm *.mkv *.avi",
+    "--file-filter=Images | *.png *.jpg *.jpeg *.webp *.gif *.heic *.bmp",
+    "--file-filter=Documents & Text | *.md *.markdown *.txt *.pdf *.doc *.docx *.csv *.json *.yaml *.yml *.rtf *.log *.zip",
+]
 
 TAPBACK_LABELS = {
     "love": "Loved",
@@ -332,6 +418,32 @@ def sanitize_filename(name: str, fallback: str = "attachment") -> str:
     return base[:120]
 
 
+def guess_mime_type(name: str) -> str:
+    ext = Path(name or "").suffix.lower()
+    if ext in EXTRA_MIMES:
+        return EXTRA_MIMES[ext]
+    mime_type, _ = mimetypes.guess_type(name)
+    return mime_type or "application/octet-stream"
+
+
+def classify_attachment(name: str, mime_type: str = "") -> str:
+    mime = (mime_type or "").split(";", 1)[0].strip().lower()
+    tname = (name or "").strip().lower()
+    if mime.startswith("image/") or any(tname.endswith(ext) for ext in IMAGE_EXTS):
+        return "image"
+    if mime.startswith("video/") or any(tname.endswith(ext) for ext in VIDEO_EXTS):
+        return "video"
+    if mime.startswith("audio/") or any(tname.endswith(ext) for ext in AUDIO_EXTS):
+        return "audio"
+    if (
+        mime.startswith("text/")
+        or mime in ("application/pdf", "application/json", "application/xml", "application/rtf")
+        or any(tname.endswith(ext) for ext in DOC_EXTS)
+    ):
+        return "document"
+    return "file"
+
+
 def is_plugin_payload(att: dict[str, Any]) -> bool:
     tname = (att.get("transferName") or "").lower()
     mime = (att.get("mimeType") or "").lower()
@@ -341,11 +453,29 @@ def is_plugin_payload(att: dict[str, Any]) -> bool:
 def is_image_attachment(att: dict[str, Any]) -> bool:
     if is_plugin_payload(att):
         return False
-    mime = (att.get("mimeType") or "").lower()
-    if mime.startswith("image/"):
-        return True
-    tname = (att.get("transferName") or "").lower()
-    return any(tname.endswith(ext) for ext in (".png", ".jpg", ".jpeg", ".webp", ".gif", ".heic", ".bmp"))
+    return classify_attachment(
+        str(att.get("transferName") or ""),
+        str(att.get("mimeType") or ""),
+    ) == "image"
+
+
+def is_video_attachment(att: dict[str, Any]) -> bool:
+    if is_plugin_payload(att):
+        return False
+    return classify_attachment(
+        str(att.get("transferName") or ""),
+        str(att.get("mimeType") or ""),
+    ) == "video"
+
+
+def format_attachment_summary(atts: list[dict[str, Any]]) -> str:
+    if not atts:
+        return ""
+    if any(is_image_attachment(a) for a in atts):
+        return "[Image]" if len(atts) == 1 else f"[{len(atts)} images]"
+    if any(is_video_attachment(a) for a in atts):
+        return "[Video]" if len(atts) == 1 else f"[{len(atts)} videos]"
+    return f"[{sanitize_filename(atts[0].get('transferName') or 'Attachment')}]"
 
 
 def safe_guid_hash(guid: str) -> str:
@@ -504,10 +634,7 @@ def fetch_latest_incoming_detail(
                 if thumb_path:
                     break
         if not text and raw_atts:
-            if any(is_image_attachment(a) for a in raw_atts):
-                text = "[Image]" if len(raw_atts) == 1 else f"[{len(raw_atts)} images]"
-            else:
-                text = f"[{sanitize_filename(raw_atts[0].get('transferName') or 'Attachment')}]"
+            text = format_attachment_summary(raw_atts)
         return {
             "senderName": sender_name,
             "text": text,
@@ -598,10 +725,7 @@ def cmd_chats(args: argparse.Namespace) -> None:
             if isinstance(a, dict) and not is_plugin_payload(a)
         ]
         if not last_text and last_atts:
-            if any(is_image_attachment(a) for a in last_atts):
-                last_text = "[Image]" if len(last_atts) == 1 else f"[{len(last_atts)} images]"
-            else:
-                last_text = f"[{sanitize_filename(last_atts[0].get('transferName') or 'Attachment')}]"
+            last_text = format_attachment_summary(last_atts)
 
         seen_ts = int(seen.get(guid) or 0)
         # First run initializes baseline so old history doesn't light up as unread
@@ -759,14 +883,18 @@ def cmd_messages(args: argparse.Namespace) -> None:
             att_guid = str(att.get("guid") or "").strip()
             if not att_guid:
                 continue
-            img = is_image_attachment(att)
+            att_name = sanitize_filename(att.get("transferName") or "attachment")
+            att_mime = str(att.get("mimeType") or "")
+            att_kind = classify_attachment(att_name, att_mime)
+            img = att_kind == "image"
             thumb_path = find_cached_thumb(att_guid) if img else ""
             atts_out.append({
                 "guid": att_guid,
-                "name": sanitize_filename(att.get("transferName") or "attachment"),
-                "mimeType": str(att.get("mimeType") or ""),
+                "name": att_name,
+                "mimeType": att_mime,
                 "totalBytes": int(att.get("totalBytes") or 0),
                 "isImage": img,
+                "kind": att_kind,
                 "thumbPath": thumb_path,
             })
 
@@ -897,9 +1025,8 @@ def send_attachment_request(
         fail("file", f"File exceeds {MAX_UPLOAD_BYTES // (1024 * 1024)} MB limit")
 
     file_bytes = file_path.read_bytes()
-    name = sanitize_filename(file_path.name, fallback="image.png")
-    mime_type, _ = mimetypes.guess_type(name)
-    mime_type = mime_type or "application/octet-stream"
+    name = sanitize_filename(file_path.name, fallback="attachment")
+    mime_type = guess_mime_type(name)
 
     body, ctype = build_multipart(
         fields=[
@@ -1083,6 +1210,16 @@ def cmd_new_chat(args: argparse.Namespace) -> None:
         subtitle = formatted if title != formatted else ""
 
     now_ms = sent_date_ms or int(time.time() * 1000)
+    fallback_preview = ""
+    if file_arg:
+        fname = sanitize_filename(Path(file_arg).name, fallback="attachment")
+        fkind = classify_attachment(fname, guess_mime_type(fname))
+        if fkind == "image":
+            fallback_preview = "[Image]"
+        elif fkind == "video":
+            fallback_preview = "[Video]"
+        else:
+            fallback_preview = f"[{fname}]"
     emit({
         "ok": True,
         "guids": sent_guids,
@@ -1095,7 +1232,7 @@ def cmd_new_chat(args: argparse.Namespace) -> None:
             "handle": handle,
             "isGroup": is_group,
             "participantCount": len(addresses),
-            "lastText": (text or "[Image]")[:180],
+            "lastText": (text or fallback_preview or "[Attachment]")[:180],
             "lastDateMs": now_ms,
             "lastFromMe": True,
             "unread": False,
@@ -1178,7 +1315,7 @@ def cmd_open_attachment(args: argparse.Namespace) -> None:
             password,
             "GET",
             f"/api/v1/attachment/{enc_guid}/download",
-            timeout=30,
+            timeout=DOWNLOAD_TIMEOUT_SEC,
             max_bytes=MAX_DOWNLOAD_BYTES,
         )
         tmp = dest.with_suffix(dest.suffix + f".tmp.{os.getpid()}")
@@ -1420,26 +1557,14 @@ def _pick_file_portal(
 
     GLib.timeout_add_seconds(300, on_timeout)
 
-    default_filters = [
-        (
-            "Images",
-            [
-                (0, "*.png"),
-                (0, "*.jpg"),
-                (0, "*.jpeg"),
-                (0, "*.webp"),
-                (0, "*.gif"),
-                (0, "*.heic"),
-            ],
-        ),
-        ("All files", [(0, "*")]),
-    ]
-    filters = GLib.Variant("a(sa(us))", filter_specs or default_filters)
+    active_filters = filter_specs or ATTACHMENT_PORTAL_FILTERS
+    filters = GLib.Variant("a(sa(us))", active_filters)
     options = {
         "handle_token": GLib.Variant("s", token),
         "multiple": GLib.Variant("b", False),
         "accept_label": GLib.Variant("s", accept_label),
         "filters": filters,
+        "current_filter": GLib.Variant("(sa(us))", active_filters[0]),
     }
     try:
         bus.call_sync(
@@ -1459,15 +1584,12 @@ def _pick_file_portal(
     return result["path"]
 
 
-def _pick_file_zenity(title: str = "Attach image or file", filter_args: list[str] | None = None) -> str | None:
+def _pick_file_zenity(title: str = "Attach file", filter_args: list[str] | None = None) -> str | None:
     cmd = ["zenity", "--file-selection", f"--title={title}"]
     if filter_args:
         cmd.extend(filter_args)
     else:
-        cmd.extend([
-            "--file-filter=Images | *.png *.jpg *.jpeg *.webp *.gif *.heic",
-            "--file-filter=All files | *",
-        ])
+        cmd.extend(ATTACHMENT_ZENITY_FILTERS)
     proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
     if proc.returncode == 0 and proc.stdout.strip():
         return proc.stdout.strip().splitlines()[0]
@@ -1499,18 +1621,34 @@ def _file_payload(path_str: str) -> dict[str, Any]:
     if not p.is_file():
         fail("file", "File does not exist")
     size = p.stat().st_size
+    if size <= 0:
+        fail("file", "Selected file is empty")
     if size > MAX_UPLOAD_BYTES:
         fail("file", f"File exceeds {MAX_UPLOAD_BYTES // (1024 * 1024)} MB limit")
-    mime_type, _ = mimetypes.guess_type(p.name)
-    mime_type = mime_type or "application/octet-stream"
+    mime_type = guess_mime_type(p.name)
+    kind = classify_attachment(p.name, mime_type)
     return {
         "ok": True,
         "path": str(p),
         "name": sanitize_filename(p.name),
         "size": size,
         "mimeType": mime_type,
-        "isImage": mime_type.startswith("image/"),
+        "kind": kind,
+        "isImage": kind == "image",
     }
+
+
+def _extract_file_uri(raw: str) -> str | None:
+    for line in (raw or "").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or line in ("copy", "cut"):
+            continue
+        if line.startswith("file://"):
+            parsed = urllib.parse.urlparse(line)
+            candidate = urllib.parse.unquote(parsed.path)
+            if Path(candidate).is_file():
+                return candidate
+    return None
 
 
 def cmd_pick_file(_args: argparse.Namespace) -> None:
@@ -1554,7 +1692,7 @@ def cmd_paste_clipboard(_args: argparse.Namespace) -> None:
             )
             if raw_proc.returncode == 0 and raw_proc.stdout:
                 if len(raw_proc.stdout) > MAX_UPLOAD_BYTES:
-                    fail("file", "Clipboard image exceeds 25 MB limit")
+                    fail("file", f"Clipboard image exceeds {MAX_UPLOAD_BYTES // (1024 * 1024)} MB limit")
                 CLIPBOARD_DIR.mkdir(parents=True, exist_ok=True)
                 ext = IMAGE_MIMES[preferred]
                 dest = CLIPBOARD_DIR / f"clip-{int(time.time() * 1000)}{ext}"
@@ -1563,23 +1701,20 @@ def cmd_paste_clipboard(_args: argparse.Namespace) -> None:
                 prune_old_cache(CLIPBOARD_DIR, max_files=20)
                 emit(_file_payload(str(dest)))
 
-    if "text/uri-list" in types:
-        uri_proc = subprocess.run(
-            ["wl-paste", "--no-newline", "--type", "text/uri-list"],
-            capture_output=True,
-            text=True,
-            timeout=3,
-            check=False,
-        )
-        for line in uri_proc.stdout.splitlines():
-            line = line.strip()
-            if line.startswith("file://"):
-                parsed = urllib.parse.urlparse(line)
-                candidate = urllib.parse.unquote(parsed.path)
-                if Path(candidate).is_file():
-                    emit(_file_payload(candidate))
+    for uri_mime in ("text/uri-list", "x-special/gnome-copied-files"):
+        if uri_mime in types:
+            uri_proc = subprocess.run(
+                ["wl-paste", "--no-newline", "--type", uri_mime],
+                capture_output=True,
+                text=True,
+                timeout=3,
+                check=False,
+            )
+            candidate = _extract_file_uri(uri_proc.stdout)
+            if candidate:
+                emit(_file_payload(candidate))
 
-    emit({"ok": False, "reason": "no-image"})
+    emit({"ok": False, "reason": "no-file"})
 
 
 def cmd_set_alias(args: argparse.Namespace) -> None:

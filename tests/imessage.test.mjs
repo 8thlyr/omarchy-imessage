@@ -67,7 +67,9 @@ test("parseMessages keeps attachments and reactions bounded", () => {
         dateMs: 1797300000000,
         senderName: "",
         attachments: [
-          { guid: "a1", name: "pic.png", mimeType: "image/png", totalBytes: 1024, isImage: true, thumbPath: "/tmp/t.png" }
+          { guid: "a1", name: "pic.png", mimeType: "image/png", totalBytes: 1024, isImage: true, kind: "image", thumbPath: "/tmp/t.png" },
+          { guid: "a2", name: "clip.mp4", mimeType: "video/mp4", totalBytes: 11065177, isImage: false, thumbPath: "" },
+          { guid: "a3", name: "notes.md", mimeType: "text/markdown", totalBytes: 2048, isImage: false, thumbPath: "" }
         ],
         reactions: ["Loved", "Laughed 2"]
       }
@@ -76,8 +78,20 @@ test("parseMessages keeps attachments and reactions bounded", () => {
   const parsed = M.parseMessages(raw);
   assert.equal(parsed.ok, true);
   assert.equal(parsed.messages.length, 1);
-  assert.equal(parsed.messages[0].attachments.length, 1);
+  assert.equal(parsed.messages[0].attachments.length, 3);
+  assert.equal(parsed.messages[0].attachments[0].kind, "image");
+  assert.equal(parsed.messages[0].attachments[1].kind, "video");
+  assert.equal(parsed.messages[0].attachments[2].kind, "document");
   assert.equal(parsed.messages[0].reactions[0], "Loved");
+});
+
+test("attachmentKind classifies images, videos, audio, documents, and generic files", () => {
+  assert.equal(M.attachmentKind({ name: "demo.mp4", mimeType: "video/mp4" }), "video");
+  assert.equal(M.attachmentKind({ name: "clip.MOV", mimeType: "" }), "video");
+  assert.equal(M.attachmentKind({ name: "README.md", mimeType: "text/markdown" }), "document");
+  assert.equal(M.attachmentKind({ name: "spec.pdf", mimeType: "" }), "document");
+  assert.equal(M.attachmentKind({ name: "memo.m4a", mimeType: "audio/mp4" }), "audio");
+  assert.equal(M.attachmentKind({ name: "archive.bin", mimeType: "application/octet-stream" }), "file");
 });
 
 test("initials, formatBytes, and fileUrl handle edge cases", () => {

@@ -18,8 +18,8 @@
   "action.mute": "Mute notifications",
   "action.unmute": "Unmute notifications",
   "action.back": "Back to conversations",
-  "action.attach": "Attach image or file",
-  "action.paste": "Paste image from clipboard",
+  "action.attach": "Attach file",
+  "action.paste": "Paste image or file from clipboard",
   "action.send": "Send message",
   "action.removeAttachment": "Remove attachment",
   "action.rename": "Name this contact",
@@ -42,7 +42,7 @@
   "empty.none": "No conversations found.",
   "empty.threadLoading": "Loading messages...",
   "empty.threadNone": "No messages in this conversation.",
-  "status.noClipboardImage": "No image in clipboard.",
+  "status.noClipboardImage": "No image or file in clipboard.",
   "status.importedContacts": {
     "one": "Imported %1 contact.",
     "other": "Imported %1 contacts."
@@ -54,6 +54,7 @@
   "error.oversized": "BlueBubbles response was too large.",
   "error.unreadable": "Could not read BlueBubbles response.",
   "error.send": "Message failed to send.",
+  "error.http": "BlueBubbles rejected the request.",
   "error.newChat": "Could not start conversation. Check the address or try SMS.",
   "error.file": "Selected file could not be attached.",
   "error.picker": "File picker is unavailable."

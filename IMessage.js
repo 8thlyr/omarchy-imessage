@@ -83,6 +83,34 @@ function parseChats(raw) {
   };
 }
 
+function attachmentKind(att) {
+  if (!att || typeof att !== "object")
+    return "file";
+  var k = String(att.kind || "").toLowerCase();
+  if (k === "image" || k === "video" || k === "audio" || k === "document" || k === "file")
+    return k;
+  if (att.isImage === true)
+    return "image";
+  var mime = String(att.mimeType || "").split(";")[0].trim().toLowerCase();
+  var name = String(att.name || "").trim().toLowerCase();
+  if (mime.indexOf("image/") === 0 || /\.(png|jpe?g|webp|gif|heic|heif|bmp)$/.test(name))
+    return "image";
+  if (mime.indexOf("video/") === 0 || /\.(mp4|mov|m4v|webm|mkv|avi|3gp|ogv)$/.test(name))
+    return "video";
+  if (mime.indexOf("audio/") === 0 || /\.(m4a|mp3|wav|ogg|opus|flac|aac|caf)$/.test(name))
+    return "audio";
+  if (
+    mime.indexOf("text/") === 0
+    || mime === "application/pdf"
+    || mime === "application/json"
+    || mime === "application/xml"
+    || mime === "application/rtf"
+    || /\.(md|markdown|txt|pdf|docx?|rtf|csv|tsv|json|ya?ml|toml|xml|html?|log|org|rst|tex|xlsx?|pptx?)$/.test(name)
+  )
+    return "document";
+  return "file";
+}
+
 function parseMessages(raw) {
   var data = parseJson(raw);
   if (!data.ok) {
@@ -109,12 +137,14 @@ function parseMessages(raw) {
       var aguid = clampString(a.guid || "", 160);
       if (aguid === "")
         continue;
+      var akind = attachmentKind(a);
       atts.push({
         guid: aguid,
         name: clampString(a.name || "attachment", 120),
         mimeType: clampString(a.mimeType || "", 80),
         totalBytes: Math.max(0, Number(a.totalBytes) || 0),
-        isImage: a.isImage === true,
+        isImage: a.isImage === true || akind === "image",
+        kind: akind,
         thumbPath: clampString(a.thumbPath || "", 400)
       });
     }
@@ -254,13 +284,19 @@ function mergePendingMessages(serverMessages, pendingList, chatGuid, nowMs) {
     keptPending.push(item);
     var atts = [];
     if (item.fileName) {
+      var pendingKind = item.fileKind || attachmentKind({
+        name: item.fileName,
+        mimeType: item.fileMime || "",
+        isImage: item.isImage === true
+      });
       atts.push({
         guid: item.localId + "-att",
         name: item.fileName,
-        mimeType: "",
+        mimeType: String(item.fileMime || ""),
         totalBytes: item.fileSize || 0,
-        isImage: item.isImage === true,
-        thumbPath: item.isImage === true ? String(item.filePath || "") : ""
+        isImage: item.isImage === true || pendingKind === "image",
+        kind: pendingKind,
+        thumbPath: (item.isImage === true || pendingKind === "image") ? String(item.filePath || "") : ""
       });
     }
     base.push({
