@@ -123,11 +123,25 @@ test("applyReactionChange and applyPendingReactions toggle, switch, and reconcil
 
   // Optimistic pending reaction reconciles cleanly once server reflects it
   const now = 1797300020000;
-  const serverBefore = [{ guid: "m1", text: "Hi", isFromMe: false, dateMs: now, senderName: "Noah", attachments: [], reactions: base }];
+  const serverBefore = [{
+    guid: "m1",
+    text: "Hi",
+    isFromMe: true,
+    dateMs: now,
+    dateDeliveredMs: now + 100,
+    dateReadMs: now + 200,
+    senderName: "",
+    attachments: [],
+    reactions: base,
+    replyTo: { guid: "m0", senderName: "Noah", text: "Earlier msg", isFromMe: false }
+  }];
   const pending = [{ localId: "r1", chatGuid: "c1", messageGuid: "m1", reaction: "like", removed: false, sentAtMs: now, confirmed: true }];
   const overlay = M.applyPendingReactions(serverBefore, pending, "c1", now + 500, "You");
   assert.equal(overlay.messages[0].reactions[0].count, 2);
   assert.equal(overlay.messages[0].reactions[0].fromMe, true);
+  assert.equal(overlay.messages[0].replyTo.guid, "m0");
+  assert.equal(overlay.messages[0].dateDeliveredMs, now + 100);
+  assert.equal(overlay.messages[0].dateReadMs, now + 200);
   assert.equal(overlay.pendingReactions.length, 1);
 
   const serverAfter = [{ guid: "m1", text: "Hi", isFromMe: false, dateMs: now, senderName: "Noah", attachments: [], reactions: added }];
@@ -258,6 +272,90 @@ test("parseContacts and filterSuggestions match names, phone digits, and multi-r
   const multi = Array.from(M.filterSuggestions("+16305550142, sam", chats, contacts, 4));
   assert.equal(multi.length, 1);
   assert.equal(multi[0].title, "Sam");
+});
+
+test("parseMessages normalizes inline replyTo and delivery/read receipts, and mergePendingMessages keeps replyTo", () => {
+  const now = 1797300050000;
+  const raw = JSON.stringify({
+    ok: true,
+    chatGuid: "iMessage;-;+16305550142",
+    messages: [
+      {
+        guid: "m-reply",
+        text: "Sounds great!",
+        isFromMe: true,
+        dateMs: now,
+        dateDeliveredMs: now + 500,
+        dateReadMs: now + 2000,
+        senderName: "",
+        attachments: [],
+        reactions: [],
+        replyTo: {
+          guid: "m-orig",
+          senderName: "Noah",
+          text: "Dinner at 7?",
+          isFromMe: false
+        }
+      }
+    ]
+  });
+  const parsed = M.parseMessages(raw);
+  assert.equal(parsed.ok, true);
+  assert.equal(parsed.messages[0].dateDeliveredMs, now + 500);
+  assert.equal(parsed.messages[0].dateReadMs, now + 2000);
+  assert.deepEqual(
+    { ...parsed.messages[0].replyTo },
+    { guid: "m-orig", senderName: "Noah", text: "Dinner at 7?", isFromMe: false }
+  );
+
+  assert.equal(
+    M.receiptText(parsed.messages[0], now + 5000, null, "Read", "Read %1", "Delivered").startsWith("Read "),
+    true
+  );
+  assert.equal(
+    M.receiptText({ isFromMe: true, pending: false, dateDeliveredMs: now, dateReadMs: 0 }, now, null, "Read", "Read %1", "Delivered"),
+    "Delivered"
+  );
+  assert.equal(
+    M.receiptText({ isFromMe: true, pending: true, dateDeliveredMs: now, dateReadMs: now }, now, null, "Read", "Read %1", "Delivered"),
+    ""
+  );
+  assert.equal(
+    M.receiptText({ isFromMe: false, pending: false, dateDeliveredMs: now, dateReadMs: now }, now, null, "Read", "Read %1", "Delivered"),
+    ""
+  );
+
+  const pending = [{
+    localId: "p-reply-1",
+    chatGuid: "iMessage;-;+16305550142",
+    text: "On my way",
+    filePath: "",
+    fileName: "",
+    fileSize: 0,
+    isImage: false,
+    replyTo: { guid: "m-orig", senderName: "Noah", text: "Dinner at 7?", isFromMe: false },
+    sentAtMs: now,
+    dateMs: now,
+    confirmed: false,
+    serverGuids: []
+  }];
+  const merged = M.mergePendingMessages([], pending, "iMessage;-;+16305550142", now + 100);
+  assert.equal(merged.messages.length, 1);
+  assert.equal(merged.messages[0].replyTo.guid, "m-orig");
+  assert.equal(merged.messages[0].replyTo.text, "Dinner at 7?");
+});
+
+test("filterChats matches title, subtitle, phone digits, and preview text", () => {
+  const chats = [
+    { guid: "c1", title: "Home Lab", subtitle: "4 people", handle: "", lastText: "Fresh desk setup" },
+    { guid: "c2", title: "Bike Shop", subtitle: "(312) 555-0188", handle: "+13125550188", lastText: "Wheel true is done" },
+    { guid: "c3", title: "Mom", subtitle: "(312) 555-0142", handle: "+13125550142", lastText: "Sunday dinner at 6?" }
+  ];
+  assert.equal(M.filterChats(chats, "").length, 3);
+  assert.deepEqual(Array.from(M.filterChats(chats, "bike")).map((c) => c.guid), ["c2"]);
+  assert.deepEqual(Array.from(M.filterChats(chats, "dinner")).map((c) => c.guid), ["c3"]);
+  assert.deepEqual(Array.from(M.filterChats(chats, "5550188")).map((c) => c.guid), ["c2"]);
+  assert.equal(M.filterChats(chats, "nonexistent").length, 0);
 });
 
 test("IMessage.qml safety audit: PlainText on every Text, neutralized tooltips, no shell commands", () => {

@@ -14,6 +14,8 @@
     "other": "%1 unread · %2 conversations"
   },
   "action.newMessage": "New message",
+  "action.search": "Filter conversations",
+  "action.clearSearch": "Clear filter",
   "action.refresh": "Refresh",
   "action.mute": "Mute notifications",
   "action.unmute": "Unmute notifications",
@@ -27,6 +29,8 @@
   "action.openAttachment": "Open attachment",
   "action.importContacts": "Import contacts (.vcf)",
   "action.switchService": "Switch between iMessage and SMS",
+  "action.reply": "Reply",
+  "action.cancelReply": "Cancel reply",
   "action.react": "Add reaction",
   "tapback.love": "Love",
   "tapback.like": "Like",
@@ -52,6 +56,13 @@
   "composer.placeholder": "Message...",
   "composer.sending": "Sending...",
   "message.sending": "Sending...",
+  "reply.prefix": "Replying to %1",
+  "reply.you": "You",
+  "receipt.delivered": "Delivered",
+  "receipt.read": "Read",
+  "receipt.readAt": "Read %1",
+  "search.placeholder": "Filter conversations...",
+  "search.noMatches": "No matching conversations.",
   "attachment.loadingImage": "Loading image...",
   "rename.placeholder": "Contact name...",
   "empty.loading": "Loading conversations...",
@@ -59,6 +70,7 @@
   "empty.threadLoading": "Loading messages...",
   "empty.threadNone": "No messages in this conversation.",
   "status.noClipboardImage": "No image or file in clipboard.",
+  "status.openingAttachment": "Opening %1...",
   "status.importedContacts": {
     "one": "Imported %1 contact.",
     "other": "Imported %1 contacts."
@@ -74,5 +86,6 @@
   "error.http": "BlueBubbles rejected the request.",
   "error.newChat": "Could not start conversation. Check the address or try SMS.",
   "error.file": "Selected file could not be attached.",
+  "error.attachment": "Could not open attachment.",
   "error.picker": "File picker is unavailable."
 }

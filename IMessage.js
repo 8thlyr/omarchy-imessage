@@ -1,7 +1,7 @@
 .pragma library
 
 var MAX_RESPONSE = 2 * 1024 * 1024;
-var MAX_CHATS = 15;
+var MAX_CHATS = 25;
 var MAX_MESSAGES = 60;
 var MAX_TEXT = 2000;
 var MAX_TITLE = 100;
@@ -239,6 +239,71 @@ function applyReactionChange(reactions, reactionType, remove, youLabel) {
   return next.slice(0, 8);
 }
 
+function normalizeReplyTo(raw) {
+  if (!raw || typeof raw !== "object")
+    return null;
+  var guid = clampString(raw.guid || "", 160).trim();
+  if (guid === "")
+    return null;
+  var senderName = clampString(raw.senderName || "", 80).trim();
+  var text = clampString(raw.text || "", 160).trim();
+  return {
+    guid: guid,
+    senderName: senderName || (raw.isFromMe === true ? "You" : "Someone"),
+    text: text || "Message",
+    isFromMe: raw.isFromMe === true
+  };
+}
+
+function receiptText(msg, nowMs, locale, readLabel, readAtTemplate, deliveredLabel) {
+  if (!msg || msg.isFromMe !== true || msg.pending === true)
+    return "";
+  var readMs = Math.max(0, Number(msg.dateReadMs) || 0);
+  if (readMs > 0) {
+    var rel = formatRelativeTime(readMs, nowMs, locale);
+    if (rel !== "" && readAtTemplate)
+      return String(readAtTemplate).replace("%1", rel);
+    return String(readLabel || "Read");
+  }
+  var deliveredMs = Math.max(0, Number(msg.dateDeliveredMs) || 0);
+  if (deliveredMs > 0)
+    return String(deliveredLabel || "Delivered");
+  return "";
+}
+
+function filterChats(chats, query) {
+  var list = Array.isArray(chats) ? chats : [];
+  var q = String(query || "").trim().toLowerCase();
+  if (q === "")
+    return list;
+  var digits = q.replace(/\D/g, "");
+  var out = [];
+  for (var i = 0; i < list.length; i++) {
+    var c = list[i];
+    if (!c || !c.guid)
+      continue;
+    var title = String(c.title || "").toLowerCase();
+    var subtitle = String(c.subtitle || "").toLowerCase();
+    var handle = String(c.handle || "").toLowerCase();
+    var lastText = String(c.lastText || "").toLowerCase();
+    if (
+      title.indexOf(q) >= 0
+      || subtitle.indexOf(q) >= 0
+      || handle.indexOf(q) >= 0
+      || lastText.indexOf(q) >= 0
+    ) {
+      out.push(c);
+      continue;
+    }
+    if (digits.length >= 2) {
+      var hayDigits = (handle + " " + subtitle + " " + title).replace(/\D/g, "");
+      if (hayDigits.indexOf(digits) >= 0)
+        out.push(c);
+    }
+  }
+  return out;
+}
+
 function applyPendingReactions(messages, pendingReactions, chatGuid, nowMs, youLabel) {
   var base = Array.isArray(messages) ? messages : [];
   var list = Array.isArray(pendingReactions) ? pendingReactions : [];
@@ -283,16 +348,10 @@ function applyPendingReactions(messages, pendingReactions, chatGuid, nowMs, youL
       out.push(msg);
       continue;
     }
-    out.push({
-      guid: msg.guid,
-      text: msg.text,
-      isFromMe: msg.isFromMe,
-      dateMs: msg.dateMs,
-      senderName: msg.senderName,
-      attachments: msg.attachments,
+    out.push(Object.assign({}, msg, {
       reactions: applyReactionChange(msg.reactions, pend.reaction, pend.removed === true, youLabel),
       pending: msg.pending === true
-    });
+    }));
   }
   return { messages: out, pendingReactions: kept };
 }
@@ -357,9 +416,12 @@ function parseMessages(raw) {
       text: clampString(m.text || "", MAX_TEXT),
       isFromMe: m.isFromMe === true,
       dateMs: Math.max(0, Number(m.dateMs) || 0),
+      dateDeliveredMs: Math.max(0, Number(m.dateDeliveredMs) || 0),
+      dateReadMs: Math.max(0, Number(m.dateReadMs) || 0),
       senderName: clampString(m.senderName || "", 80),
       attachments: atts,
-      reactions: reacts
+      reactions: reacts,
+      replyTo: normalizeReplyTo(m.replyTo)
     });
   }
   return {
@@ -503,9 +565,12 @@ function mergePendingMessages(serverMessages, pendingList, chatGuid, nowMs) {
       text: String(item.text || ""),
       isFromMe: true,
       dateMs: item.dateMs || item.sentAtMs,
+      dateDeliveredMs: 0,
+      dateReadMs: 0,
       senderName: "",
       attachments: atts,
       reactions: [],
+      replyTo: normalizeReplyTo(item.replyTo),
       pending: !item.confirmed
     });
   }
