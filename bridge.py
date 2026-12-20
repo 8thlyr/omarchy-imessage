@@ -8,26 +8,25 @@ argv, or Qt Image URLs. All subcommands emit bounded JSON to stdout.
 from __future__ import annotations
 
 import argparse
-import concurrent.futures
+import atexit
 import fcntl
 import hashlib
+import http.client
 import json
-import mimetypes
 import os
-import quopri
 import re
-import shutil
-import stat
-import subprocess
+import select
+import socket
 import sys
+import threading
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
-import uuid
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Callable, Iterator
+
+TYPE_CHECKING = False
+if TYPE_CHECKING:
+    from typing import Any, Callable, Iterator
 
 PLUGIN_ID = "8thlyr.imessage"
 DEFAULT_BB_URL = "http://127.0.0.1:1234"
@@ -47,6 +46,14 @@ ATTACHMENTS_DIR = CACHE_DIR / "attachments"
 CLIPBOARD_DIR = CACHE_DIR / "clipboard"
 
 CONTACTS_TTL_SEC = 3600
+CONTACTS_FAIL_BACKOFF_SEC = 300
+CONTACTS_TIMEOUT_SEC = 5
+CHAT_QUERY_TIMEOUT_SEC = 10
+NOTIFY_PHASE_BUDGET_SEC = 4.0
+NOTIFY_DETAIL_TIMEOUT_SEC = 2.0
+NOTIFY_THUMB_TIMEOUT_SEC = 1.0
+MAX_ATTACHMENT_CACHE_FILES = 240
+MAX_ATTACHMENT_CACHE_BYTES = 512 * 1024 * 1024
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 MAX_THUMB_BYTES = 10 * 1024 * 1024
 MAX_UPLOAD_BYTES = 100 * 1024 * 1024
@@ -275,6 +282,143 @@ def load_config() -> tuple[str, str]:
     return url, pw
 
 
+_SSL_CONTEXT: Any = None
+_SSL_LOCK = threading.Lock()
+
+
+def _get_ssl_context() -> Any:
+    global _SSL_CONTEXT
+    if _SSL_CONTEXT is None:
+        with _SSL_LOCK:
+            if _SSL_CONTEXT is None:
+                import ssl
+                _SSL_CONTEXT = ssl.create_default_context()
+    return _SSL_CONTEXT
+
+
+def _enable_nodelay(sock: socket.socket | None) -> None:
+    if sock is None:
+        return
+    try:
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    except OSError:
+        pass
+
+
+class _NoDelayHTTPConnection(http.client.HTTPConnection):
+    def connect(self) -> None:
+        super().connect()
+        _enable_nodelay(self.sock)
+
+
+class _NoDelayHTTPSConnection(http.client.HTTPSConnection):
+    def connect(self) -> None:
+        super().connect()
+        _enable_nodelay(self.sock)
+
+
+class _HTTPPool:
+    """Thread-safe HTTP/1.1 keep-alive connection pool keyed by (scheme, host, port)."""
+
+    def __init__(self, max_per_host: int = 8) -> None:
+        self._max_per_host = max_per_host
+        self._lock = threading.Lock()
+        self._idle: dict[tuple[str, str, int], list[http.client.HTTPConnection]] = {}
+
+    @staticmethod
+    def _is_stale(conn: http.client.HTTPConnection) -> bool:
+        sock = conn.sock
+        if sock is None:
+            return True
+        try:
+            readable, _, _ = select.select([sock], [], [], 0.0)
+            return bool(readable)
+        except Exception:
+            return True
+
+    def acquire(
+        self,
+        scheme: str,
+        host: str,
+        port: int,
+        timeout: float,
+    ) -> tuple[http.client.HTTPConnection, bool]:
+        key = (scheme, host, port)
+        while True:
+            conn: http.client.HTTPConnection | None = None
+            with self._lock:
+                bucket = self._idle.get(key)
+                if bucket:
+                    conn = bucket.pop()
+            if conn is None:
+                break
+            if self._is_stale(conn):
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                continue
+            try:
+                conn.timeout = timeout
+                if conn.sock is not None:
+                    conn.sock.settimeout(timeout)
+                return conn, True
+            except Exception:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+        if scheme == "https":
+            conn = _NoDelayHTTPSConnection(host, port, timeout=timeout, context=_get_ssl_context())
+        else:
+            conn = _NoDelayHTTPConnection(host, port, timeout=timeout)
+        return conn, False
+
+    def release(self, key: tuple[str, str, int], conn: http.client.HTTPConnection) -> None:
+        with self._lock:
+            bucket = self._idle.setdefault(key, [])
+            if len(bucket) < self._max_per_host:
+                bucket.append(conn)
+                return
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+    def close_all(self) -> None:
+        with self._lock:
+            buckets = list(self._idle.values())
+            self._idle.clear()
+        for bucket in buckets:
+            for conn in bucket:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+
+_HTTP_POOL = _HTTPPool()
+atexit.register(_HTTP_POOL.close_all)
+_PARSED_URL_CACHE: dict[str, tuple[str, str, int, str]] = {}
+
+
+def _parse_base_url(base_url: str) -> tuple[str, str, int, str]:
+    cached = _PARSED_URL_CACHE.get(base_url)
+    if cached is not None:
+        return cached
+    parsed = urllib.parse.urlparse(base_url)
+    scheme = parsed.scheme.lower()
+    host = parsed.hostname or ""
+    if scheme not in ("http", "https") or not host:
+        fail("config", "Invalid BlueBubbles URL")
+    port = parsed.port or (443 if scheme == "https" else 80)
+    base_path = parsed.path.rstrip("/")
+    res = (scheme, host, port, base_path)
+    _PARSED_URL_CACHE[base_url] = res
+    return res
+
+
 def _read_bounded(resp: Any, limit: int) -> bytes:
     chunks: list[bytes] = []
     total = 0
@@ -289,6 +433,118 @@ def _read_bounded(resp: Any, limit: int) -> bytes:
     return b"".join(chunks)
 
 
+def _bb_request_raw(
+    base_url: str,
+    password: str,
+    method: str,
+    path: str,
+    *,
+    query: dict[str, Any] | None = None,
+    json_body: Any = None,
+    raw_body: bytes | None = None,
+    content_type: str | None = None,
+    extra_headers: dict[str, str] | None = None,
+    timeout: float = HTTP_TIMEOUT_SEC,
+    max_bytes: int = MAX_RESPONSE_BYTES,
+    allow_not_modified: bool = False,
+) -> tuple[int, bytes, dict[str, str]]:
+    scheme, host, port, base_path = _parse_base_url(base_url)
+    params: dict[str, Any] = {"password": password}
+    if query:
+        params.update(query)
+    qs = urllib.parse.urlencode(params)
+    target = f"{base_path}{path}?{qs}"
+
+    data = raw_body
+    headers: dict[str, str] = {"Connection": "keep-alive"}
+    if json_body is not None:
+        data = json.dumps(json_body).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    elif content_type:
+        headers["Content-Type"] = content_type
+    if extra_headers:
+        headers.update(extra_headers)
+
+    pool_key = (scheme, host, port)
+    eff_timeout = max(0.2, float(timeout))
+
+    for attempt in range(2):
+        conn, reused = _HTTP_POOL.acquire(scheme, host, port, eff_timeout)
+        try:
+            conn.request(method, target, body=data, headers=headers)
+            resp = conn.getresponse()
+            status = resp.status
+            resp_headers = {k.lower(): v for k, v in resp.getheaders()}
+            can_reuse = (
+                not resp.will_close
+                and resp.version == 11
+                and resp_headers.get("connection", "").lower() != "close"
+            )
+
+            if status == 304 and allow_not_modified:
+                resp.read()
+                if can_reuse:
+                    _HTTP_POOL.release(pool_key, conn)
+                else:
+                    conn.close()
+                return status, b"", resp_headers
+
+            if status >= 400:
+                body_snippet = ""
+                try:
+                    body_snippet = resp.read(512).decode("utf-8", "replace")
+                except Exception:
+                    pass
+                conn.close()
+                if status in (401, 403):
+                    fail("auth", f"HTTP {status}: {body_snippet}")
+                fail("http", f"HTTP {status}: {body_snippet}")
+
+            raw = _read_bounded(resp, max_bytes)
+            if can_reuse:
+                _HTTP_POOL.release(pool_key, conn)
+            else:
+                conn.close()
+            return status, raw, resp_headers
+        except BridgeError:
+            raise
+        except (
+            http.client.RemoteDisconnected,
+            http.client.BadStatusLine,
+            BrokenPipeError,
+            ConnectionResetError,
+        ) as exc:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            if reused and attempt == 0:
+                continue
+            fail("network", str(exc))
+        except (socket.timeout, TimeoutError) as exc:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            fail("timeout", str(exc))
+        except ValueError as exc:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            fail("oversized", str(exc))
+        except (OSError, http.client.HTTPException) as exc:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            msg = str(exc)
+            if "timed out" in msg.lower():
+                fail("timeout", msg)
+            fail("network", msg)
+    raise AssertionError("unreachable")
+
+
 def bb_request(
     base_url: str,
     password: str,
@@ -299,47 +555,22 @@ def bb_request(
     json_body: Any = None,
     raw_body: bytes | None = None,
     content_type: str | None = None,
-    timeout: int = HTTP_TIMEOUT_SEC,
+    timeout: float = HTTP_TIMEOUT_SEC,
     max_bytes: int = MAX_RESPONSE_BYTES,
 ) -> tuple[bytes, str]:
-    params: dict[str, Any] = {"password": password}
-    if query:
-        params.update(query)
-    qs = urllib.parse.urlencode(params)
-    url = f"{base_url}{path}?{qs}"
-
-    data = raw_body
-    headers: dict[str, str] = {}
-    if json_body is not None:
-        data = json.dumps(json_body).encode("utf-8")
-        headers["Content-Type"] = "application/json"
-    elif content_type:
-        headers["Content-Type"] = content_type
-
-    req = urllib.request.Request(url, data=data, headers=headers, method=method)
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            ctype = resp.headers.get("Content-Type", "")
-            return _read_bounded(resp, max_bytes), ctype
-    except urllib.error.HTTPError as exc:
-        body_snippet = ""
-        try:
-            body_snippet = exc.read(512).decode("utf-8", "replace")
-        except Exception:
-            pass
-        if exc.code in (401, 403):
-            fail("auth", f"HTTP {exc.code}: {body_snippet}")
-        fail("http", f"HTTP {exc.code}: {body_snippet}")
-    except urllib.error.URLError as exc:
-        reason = str(exc.reason)
-        if "timed out" in reason.lower():
-            fail("timeout", reason)
-        fail("network", reason)
-    except TimeoutError as exc:
-        fail("timeout", str(exc))
-    except ValueError as exc:
-        fail("oversized", str(exc))
-    raise AssertionError("unreachable")
+    _, raw, resp_headers = _bb_request_raw(
+        base_url,
+        password,
+        method,
+        path,
+        query=query,
+        json_body=json_body,
+        raw_body=raw_body,
+        content_type=content_type,
+        timeout=timeout,
+        max_bytes=max_bytes,
+    )
+    return raw, resp_headers.get("content-type", "")
 
 
 def bb_json(
@@ -401,7 +632,7 @@ def load_json_file(path: Path) -> dict[str, Any]:
 
 def save_json_atomic(path: Path, data: dict[str, Any], mode: int = 0o600) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + f".tmp.{os.getpid()}.{uuid.uuid4().hex[:6]}")
+    tmp = path.with_suffix(path.suffix + f".tmp.{os.getpid()}.{os.urandom(3).hex()}")
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     os.chmod(tmp, mode)
     tmp.replace(path)
@@ -437,43 +668,103 @@ def update_json_locked(
 def load_contacts_map(base_url: str, password: str, allow_network: bool = True) -> dict[str, str]:
     contacts: dict[str, str] = {}
 
-    # 1. BlueBubbles /api/v1/contact (cached on disk to keep calls snappy)
+    # 1. BlueBubbles /api/v1/contact (cached on disk with TTL, ETag, and failure backoff)
     cached = load_json_file(CONTACTS_CACHE_FILE)
+    now = time.time()
     fetched_at = float(cached.get("fetchedAt") or 0)
+    retry_after = float(cached.get("retryAfter") or 0)
+    cached_etag = str(cached.get("etag") or "").strip()
     bb_map = cached.get("map") if isinstance(cached.get("map"), dict) else None
-    need_fetch = bb_map is None or (allow_network and (time.time() - fetched_at) > CONTACTS_TTL_SEC)
-    if need_fetch and allow_network:
-        bb_map = {}
+    is_normalized = cached.get("normalized") is True
+    in_backoff = retry_after > now
+    need_fetch = allow_network and (not in_backoff) and (
+        bb_map is None or (now - fetched_at) > CONTACTS_TTL_SEC
+    )
+    if need_fetch:
+        extra_headers = {"If-None-Match": cached_etag} if (cached_etag and bb_map is not None) else None
         try:
-            res = bb_json(base_url, password, "GET", "/api/v1/contact", timeout=8)
-            for entry in res.get("data") or []:
-                if not isinstance(entry, dict):
-                    continue
-                name = (entry.get("displayName") or "").strip()
-                if not name:
-                    first = (entry.get("firstName") or "").strip()
-                    last = (entry.get("lastName") or "").strip()
-                    name = f"{first} {last}".strip()
-                if not name:
-                    continue
-                for ph in entry.get("phoneNumbers") or []:
-                    addr = ph.get("address") if isinstance(ph, dict) else str(ph)
-                    key = normalize_handle(addr or "")
-                    if key:
-                        bb_map[key] = name
-                for em in entry.get("emails") or []:
-                    addr = em.get("address") if isinstance(em, dict) else str(em)
-                    key = normalize_handle(addr or "")
-                    if key:
-                        bb_map[key] = name
-            save_json_atomic(CONTACTS_CACHE_FILE, {"fetchedAt": time.time(), "map": bb_map})
+            status, raw, resp_headers = _bb_request_raw(
+                base_url,
+                password,
+                "GET",
+                "/api/v1/contact",
+                extra_headers=extra_headers,
+                timeout=CONTACTS_TIMEOUT_SEC,
+                allow_not_modified=True,
+            )
+            new_etag = resp_headers.get("etag", cached_etag).strip()
+            if status == 304 and bb_map is not None:
+                save_json_atomic(
+                    CONTACTS_CACHE_FILE,
+                    {
+                        "fetchedAt": now,
+                        "etag": new_etag,
+                        "retryAfter": 0,
+                        "normalized": is_normalized,
+                        "map": bb_map,
+                    },
+                )
+            else:
+                res = json.loads(raw.decode("utf-8"))
+                fresh_map: dict[str, str] = {}
+                for entry in (res.get("data") if isinstance(res, dict) else None) or []:
+                    if not isinstance(entry, dict):
+                        continue
+                    name = (entry.get("displayName") or "").strip()
+                    if not name:
+                        first = (entry.get("firstName") or "").strip()
+                        last = (entry.get("lastName") or "").strip()
+                        name = f"{first} {last}".strip()
+                    if not name:
+                        continue
+                    for ph in entry.get("phoneNumbers") or []:
+                        addr = ph.get("address") if isinstance(ph, dict) else str(ph)
+                        key = normalize_handle(addr or "")
+                        if key:
+                            fresh_map[key] = name
+                    for em in entry.get("emails") or []:
+                        addr = em.get("address") if isinstance(em, dict) else str(em)
+                        key = normalize_handle(addr or "")
+                        if key:
+                            fresh_map[key] = name
+                bb_map = fresh_map
+                is_normalized = True
+                save_json_atomic(
+                    CONTACTS_CACHE_FILE,
+                    {
+                        "fetchedAt": now,
+                        "etag": new_etag,
+                        "retryAfter": 0,
+                        "normalized": True,
+                        "map": bb_map,
+                    },
+                )
         except (BridgeError, Exception):
-            # Never fail a chat fetch just because contacts lookup failed
+            # Never fail a chat fetch just because contacts lookup failed; back off
+            # retries so a broken /api/v1/contact does not stall every 15s poll.
             bb_map = cached.get("map") if isinstance(cached.get("map"), dict) else {}
+            try:
+                save_json_atomic(
+                    CONTACTS_CACHE_FILE,
+                    {
+                        "fetchedAt": fetched_at,
+                        "etag": cached_etag,
+                        "retryAfter": now + CONTACTS_FAIL_BACKOFF_SEC,
+                        "normalized": is_normalized,
+                        "map": bb_map,
+                    },
+                )
+            except Exception:
+                pass
 
-    for k, v in (bb_map or {}).items():
-        if isinstance(k, str) and isinstance(v, str) and v.strip():
-            contacts[normalize_handle(k)] = v.strip()
+    if is_normalized and isinstance(bb_map, dict):
+        for k, v in bb_map.items():
+            if isinstance(k, str) and isinstance(v, str) and v:
+                contacts[k] = v
+    else:
+        for k, v in (bb_map or {}).items():
+            if isinstance(k, str) and isinstance(v, str) and v.strip():
+                contacts[normalize_handle(k)] = v.strip()
 
     # 2. Local vCard import (~/.config/omarchy-imessage/imported-contacts.json)
     imported = load_json_file(IMPORTED_CONTACTS_FILE)
@@ -518,6 +809,7 @@ def guess_mime_type(name: str) -> str:
     ext = Path(name or "").suffix.lower()
     if ext in EXTRA_MIMES:
         return EXTRA_MIMES[ext]
+    import mimetypes
     mime_type, _ = mimetypes.guess_type(name)
     return mime_type or "application/octet-stream"
 
@@ -589,7 +881,14 @@ def find_cached_thumb(guid: str) -> str:
     return ""
 
 
-def ensure_thumb(base_url: str, password: str, guid: str, mime_hint: str = "") -> str:
+def ensure_thumb(
+    base_url: str,
+    password: str,
+    guid: str,
+    mime_hint: str = "",
+    *,
+    timeout: float = HTTP_TIMEOUT_SEC,
+) -> str:
     guid = str(guid or "").strip()
     if not guid:
         return ""
@@ -607,7 +906,7 @@ def ensure_thumb(base_url: str, password: str, guid: str, mime_hint: str = "") -
             "GET",
             f"/api/v1/attachment/{enc_guid}/download",
             query={"height": 320, "quality": "good"},
-            timeout=15,
+            timeout=timeout,
             max_bytes=MAX_THUMB_BYTES,
         )
         if not raw:
@@ -616,7 +915,7 @@ def ensure_thumb(base_url: str, password: str, guid: str, mime_hint: str = "") -
         actual_mime = ctype.split(";", 1)[0].strip().lower()
         if actual_mime in IMAGE_MIMES:
             dest = ATTACHMENTS_DIR / f"thumb_{safe_guid_hash(guid)}{IMAGE_MIMES[actual_mime]}"
-        tmp = dest.with_suffix(dest.suffix + f".tmp.{os.getpid()}.{uuid.uuid4().hex[:6]}")
+        tmp = dest.with_suffix(dest.suffix + f".tmp.{os.getpid()}.{os.urandom(3).hex()}")
         tmp.write_bytes(raw)
         os.chmod(tmp, 0o600)
         tmp.replace(dest)
@@ -625,17 +924,42 @@ def ensure_thumb(base_url: str, password: str, guid: str, mime_hint: str = "") -
         return ""
 
 
-def prune_old_cache(directory: Path, max_files: int = 200) -> None:
+def prune_old_cache(
+    directory: Path,
+    max_files: int = 200,
+    max_total_bytes: int | None = None,
+) -> None:
     if not directory.is_dir():
         return
     try:
-        files = sorted(
-            (p for p in directory.iterdir() if p.is_file()),
-            key=lambda p: p.stat().st_mtime,
-            reverse=True,
-        )
-        for old in files[max_files:]:
-            old.unlink(missing_ok=True)
+        entries: list[tuple[float, int, str]] = []
+        with os.scandir(directory) as it:
+            for de in it:
+                try:
+                    if not de.is_file():
+                        continue
+                    st = de.stat()
+                    entries.append((st.st_mtime, st.st_size, de.path))
+                except OSError:
+                    continue
+        if len(entries) <= max_files and max_total_bytes is None:
+            return
+        entries.sort(key=lambda item: item[0], reverse=True)
+        total_bytes = 0
+        for idx, (_mtime, size, path_str) in enumerate(entries):
+            if idx >= max_files:
+                try:
+                    os.unlink(path_str)
+                except OSError:
+                    pass
+                continue
+            if max_total_bytes is not None and idx > 0 and (total_bytes + size) > max_total_bytes:
+                try:
+                    os.unlink(path_str)
+                except OSError:
+                    pass
+                continue
+            total_bytes += size
     except Exception:
         pass
 
@@ -659,6 +983,7 @@ def send_desktop_notification(
     body: str,
     image_path: str = "",
 ) -> bool:
+    import subprocess
     notif_bin = os.environ.get("OMARCHY_IMESSAGE_NOTIFY_BIN", "omarchy-notification-send")
     safe_head = safe_headline(headline)
     safe_body = neutralize_markup(clean_text(body))[:240] or "New message"
@@ -674,7 +999,7 @@ def send_desktop_notification(
     cmd.append(safe_head)
     cmd.extend(["--exec", "omarchy-shell", PLUGIN_ID, "openChat", chat_guid])
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=5, check=False)
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=3, check=False)
         return proc.returncode == 0
     except Exception:
         return False
@@ -686,6 +1011,9 @@ def fetch_latest_incoming_detail(
     chat_guid: str,
     contacts: dict[str, str],
     since_ms: int = 0,
+    *,
+    detail_timeout: float = NOTIFY_DETAIL_TIMEOUT_SEC,
+    thumb_deadline: float | None = None,
 ) -> dict[str, Any] | None:
     """Fetch recent messages to find the newest real incoming message (skipping tapbacks)."""
     try:
@@ -701,7 +1029,7 @@ def fetch_latest_incoming_detail(
                 "sort": "DESC",
                 "with": ["attachment", "handle"],
             },
-            timeout=6,
+            timeout=detail_timeout,
         )
         rows = [r for r in (res.get("data") or []) if isinstance(r, dict)]
         row: dict[str, Any] | None = None
@@ -728,12 +1056,22 @@ def fetch_latest_incoming_detail(
         thumb_path = ""
         for att in raw_atts:
             if is_image_attachment(att):
-                thumb_path = ensure_thumb(
-                    base_url,
-                    password,
-                    str(att.get("guid") or ""),
-                    str(att.get("mimeType") or ""),
-                )
+                att_guid = str(att.get("guid") or "").strip()
+                thumb_path = find_cached_thumb(att_guid)
+                if not thumb_path and att_guid:
+                    thumb_timeout = NOTIFY_THUMB_TIMEOUT_SEC
+                    if thumb_deadline is not None:
+                        rem = thumb_deadline - time.monotonic()
+                        if rem < 0.35:
+                            break
+                        thumb_timeout = min(NOTIFY_THUMB_TIMEOUT_SEC, rem)
+                    thumb_path = ensure_thumb(
+                        base_url,
+                        password,
+                        att_guid,
+                        str(att.get("mimeType") or ""),
+                        timeout=thumb_timeout,
+                    )
                 if thumb_path:
                     break
         if not text and raw_atts:
@@ -769,6 +1107,7 @@ def cmd_chats(args: argparse.Namespace) -> None:
             "with": ["lastMessage", "participants"],
             "sort": "lastmessage",
         },
+        timeout=CHAT_QUERY_TIMEOUT_SEC,
     )
 
     chats_out: list[dict[str, Any]] = []
@@ -885,6 +1224,7 @@ def cmd_chats(args: argparse.Namespace) -> None:
                     "lastText": last_text,
                     "lastDateMs": last_date,
                     "sinceMs": effective_notified,
+                    "isTapback": bool(last_assoc),
                 })
 
         chats_out.append({
@@ -956,23 +1296,40 @@ def cmd_chats(args: argparse.Namespace) -> None:
             pass
 
     notified_sent = 0
-    for cand in notify_candidates[:3]:
-        detail = fetch_latest_incoming_detail(
-            base_url,
-            password,
-            cand["guid"],
-            contacts,
-            since_ms=int(cand.get("sinceMs") or 0),
-        )
-        if detail is None:
-            # Was a tapback on an older message, system message, or own message
-            continue
-        headline = cand["title"]
-        if cand["isGroup"] and detail.get("senderName"):
-            headline = f"{cand['title']}: {detail['senderName']}"
-        body = detail.get("text") or cand["lastText"] or "New message"
-        if send_desktop_notification(cand["guid"], headline, body, detail.get("thumbPath") or ""):
-            notified_sent += 1
+    if notify_candidates:
+        # Keep total notification + thumbnail work strictly bounded well under
+        # QML's 20s poll timeout; skip slow uncached thumb downloads rather than
+        # stalling the chat list refresh.
+        notify_deadline = time.monotonic() + NOTIFY_PHASE_BUDGET_SEC
+        for cand in notify_candidates[:3]:
+            rem = notify_deadline - time.monotonic()
+            if rem <= 0.35:
+                if cand.get("isTapback"):
+                    continue
+                detail: dict[str, Any] | None = {
+                    "senderName": "",
+                    "text": cand["lastText"],
+                    "thumbPath": "",
+                }
+            else:
+                detail = fetch_latest_incoming_detail(
+                    base_url,
+                    password,
+                    cand["guid"],
+                    contacts,
+                    since_ms=int(cand.get("sinceMs") or 0),
+                    detail_timeout=min(NOTIFY_DETAIL_TIMEOUT_SEC, rem),
+                    thumb_deadline=notify_deadline,
+                )
+                if detail is None:
+                    # Was a tapback on an older message, system message, or own message
+                    continue
+            headline = cand["title"]
+            if cand["isGroup"] and detail.get("senderName"):
+                headline = f"{cand['title']}: {detail['senderName']}"
+            body = detail.get("text") or cand["lastText"] or "New message"
+            if send_desktop_notification(cand["guid"], headline, body, detail.get("thumbPath") or ""):
+                notified_sent += 1
 
     emit({
         "ok": True,
@@ -1242,6 +1599,7 @@ def cmd_messages(args: argparse.Namespace) -> None:
 
 def cmd_fetch_thumbs(args: argparse.Namespace) -> None:
     """Download image thumbnails in parallel and stream one JSON line per result."""
+    import concurrent.futures
     base_url, password = load_config()
     guids = [g.strip() for g in (args.guids or []) if g and g.strip()][:24]
     if not guids:
@@ -1261,7 +1619,11 @@ def cmd_fetch_thumbs(args: argparse.Namespace) -> None:
             sys.stdout.write(json.dumps(res, ensure_ascii=False) + "\n")
             sys.stdout.flush()
 
-    prune_old_cache(ATTACHMENTS_DIR, max_files=240)
+    prune_old_cache(
+        ATTACHMENTS_DIR,
+        max_files=MAX_ATTACHMENT_CACHE_FILES,
+        max_total_bytes=MAX_ATTACHMENT_CACHE_BYTES,
+    )
     sys.exit(0)
 
 
@@ -1272,6 +1634,7 @@ def build_multipart(
     mime_type: str,
     file_bytes: bytes,
 ) -> tuple[bytes, str]:
+    import uuid
     boundary = f"----OmarchyIMessage{uuid.uuid4().hex}"
     parts: list[bytes] = []
     for name, value in fields:
@@ -1304,6 +1667,7 @@ def send_text_request(
     reply_to: str = "",
     part_index: int = 0,
 ) -> dict[str, Any]:
+    import uuid
     body: dict[str, Any] = {
         "chatGuid": chat_guid,
         "tempGuid": f"omarchy-{uuid.uuid4()}",
@@ -1332,6 +1696,7 @@ def send_attachment_request(
     reply_to: str = "",
     part_index: int = 0,
 ) -> dict[str, Any]:
+    import uuid
     if not file_path.is_file():
         fail("file", "Selected file does not exist")
     size = file_path.stat().st_size
@@ -1558,6 +1923,7 @@ def cmd_new_chat(args: argparse.Namespace) -> None:
                 sent_guids.append(str(txt_data["guid"]))
             sent_date_ms = max(sent_date_ms, int(txt_data.get("dateCreated") or 0))
     else:
+        import uuid
         payload = {
             "addresses": addresses,
             "message": text,
@@ -1647,6 +2013,8 @@ def cmd_contacts(_args: argparse.Namespace) -> None:
 
 
 def cmd_check(args: argparse.Namespace) -> None:
+    import shutil
+    import stat
     checks: dict[str, Any] = {
         "configPath": str(CONFIG_FILE),
         "configExists": CONFIG_FILE.is_file(),
@@ -1700,7 +2068,12 @@ def cmd_open_attachment(args: argparse.Namespace) -> None:
     safe_name = sanitize_filename(args.name or "attachment")
     ATTACHMENTS_DIR.mkdir(parents=True, exist_ok=True)
     dest = ATTACHMENTS_DIR / f"full_{safe_guid_hash(att_guid)}_{safe_name}"
-    if not (dest.is_file() and dest.stat().st_size > 0):
+    if dest.is_file() and dest.stat().st_size > 0:
+        try:
+            os.utime(dest, None)
+        except OSError:
+            pass
+    else:
         enc_guid = urllib.parse.quote(att_guid, safe="")
         raw, _ = bb_request(
             base_url,
@@ -1710,10 +2083,15 @@ def cmd_open_attachment(args: argparse.Namespace) -> None:
             timeout=DOWNLOAD_TIMEOUT_SEC,
             max_bytes=MAX_DOWNLOAD_BYTES,
         )
-        tmp = dest.with_suffix(dest.suffix + f".tmp.{os.getpid()}")
+        tmp = dest.with_suffix(dest.suffix + f".tmp.{os.getpid()}.{os.urandom(3).hex()}")
         tmp.write_bytes(raw)
         os.chmod(tmp, 0o600)
         tmp.replace(dest)
+    prune_old_cache(
+        ATTACHMENTS_DIR,
+        max_files=MAX_ATTACHMENT_CACHE_FILES,
+        max_total_bytes=MAX_ATTACHMENT_CACHE_BYTES,
+    )
     emit({"ok": True, "path": str(dest)})
 
 
@@ -1731,6 +2109,7 @@ def _unescape_vcard(val: str) -> str:
 def _decode_vcard_value(raw_val: str, params_upper: str) -> str:
     val = raw_val
     if "ENCODING=QUOTED-PRINTABLE" in params_upper or ";QUOTED-PRINTABLE" in params_upper:
+        import quopri
         try:
             val = quopri.decodestring(val.encode("utf-8", "ignore")).decode("utf-8", "replace")
         except Exception:
@@ -1798,6 +2177,7 @@ def parse_vcard_text(text: str) -> list[dict[str, Any]]:
             # N:Family;Given;Additional;Prefix;Suffix
             n_val = raw_val
             if "ENCODING=QUOTED-PRINTABLE" in params_upper or ";QUOTED-PRINTABLE" in params_upper:
+                import quopri
                 try:
                     n_val = quopri.decodestring(n_val.encode("utf-8", "ignore")).decode("utf-8", "replace")
                 except Exception:
@@ -1906,6 +2286,7 @@ def _pick_file_portal(
     accept_label: str = "Attach",
     filter_specs: list[tuple[str, list[tuple[int, str]]]] | None = None,
 ) -> str | None:
+    import uuid
     import gi  # type: ignore
 
     gi.require_version("Gio", "2.0")
@@ -1977,6 +2358,7 @@ def _pick_file_portal(
 
 
 def _pick_file_zenity(title: str = "Attach file", filter_args: list[str] | None = None) -> str | None:
+    import subprocess
     cmd = ["zenity", "--file-selection", f"--title={title}"]
     if filter_args:
         cmd.extend(filter_args)
@@ -2060,6 +2442,7 @@ def cmd_pick_file(_args: argparse.Namespace) -> None:
 
 
 def cmd_paste_clipboard(_args: argparse.Namespace) -> None:
+    import subprocess
     try:
         types_proc = subprocess.run(
             ["wl-paste", "--list-types"],

@@ -1029,6 +1029,238 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(out2["notifiedCount"], 0)
         self.assertEqual(len(log_file.read_text(encoding="utf-8").splitlines()), 1)
 
+    def test_keepalive_contacts_etag_backoff_open_attachment_prune_and_slow_thumb_bound(self) -> None:
+        import time
+
+        # Dedicated HTTP/1.1 keep-alive server that counts accepted TCP connections
+        class CountingServer(http.server.ThreadingHTTPServer):
+            allow_reuse_address = True
+
+            def __init__(self, addr, handler_cls):
+                self.tcp_connections = 0
+                self._lock = threading.Lock()
+                super().__init__(addr, handler_cls)
+
+            def get_request(self):
+                sock, client = super().get_request()
+                with self._lock:
+                    self.tcp_connections += 1
+                return sock, client
+
+        state = {
+            "contacts_gets": 0,
+            "contacts_304": 0,
+            "fail_contacts": False,
+            "thumb_delay": 0.0,
+            "etag": '"v1-contacts"',
+        }
+        req_lock = threading.Lock()
+        parent_map = {
+            f"m-p-{i}": {
+                "guid": f"m-p-{i}",
+                "text": f"Parent {i}",
+                "isFromMe": False,
+                "dateCreated": 1797200000000 + i,
+                "handle": {"address": "+16305550142"},
+                "attachments": [],
+            }
+            for i in range(4)
+        }
+        chats_rows = [
+            {
+                "guid": "iMessage;-;+16305550142",
+                "displayName": "",
+                "chatIdentifier": "+16305550142",
+                "style": 45,
+                "isArchived": False,
+                "participants": [{"address": "+16305550142"}],
+                "lastMessage": {
+                    "guid": "m-1",
+                    "text": "Photo incoming",
+                    "isFromMe": False,
+                    "dateCreated": 1797300000000,
+                    "attachments": [{"guid": "att-slow-1", "mimeType": "image/png", "transferName": "slow.png"}],
+                },
+            }
+        ]
+        msg_rows = [
+            {
+                "guid": f"m-child-{i}",
+                "text": f"Reply {i}",
+                "isFromMe": False,
+                "dateCreated": 1797300010000 + i,
+                "threadOriginatorGuid": f"m-p-{i}",
+                "associatedMessageType": None,
+                "handle": {"address": "+16305550142"},
+                "attachments": [{"guid": "att-slow-1", "mimeType": "image/png", "transferName": "slow.png"}] if i == 0 else [],
+            }
+            for i in range(4)
+        ]
+
+        class KeepAliveHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+            disable_nagle_algorithm = True
+
+            def log_message(self, _fmt, *_args):
+                pass
+
+            def _send(self, raw: bytes, ctype: str, status: int = 200, extra: dict[str, str] | None = None):
+                self.send_response(status)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(raw)))
+                if extra:
+                    for k, v in extra.items():
+                        self.send_header(k, v)
+                self.end_headers()
+                if raw:
+                    try:
+                        self.wfile.write(raw)
+                    except BrokenPipeError:
+                        pass
+
+            def do_GET(self):
+                parsed = urllib.parse.urlparse(self.path)
+                if parsed.path == "/api/v1/contact":
+                    with req_lock:
+                        state["contacts_gets"] += 1
+                    if state["fail_contacts"]:
+                        self._send(b'{"status":500}', "application/json", status=500)
+                        return
+                    if self.headers.get("If-None-Match") == state["etag"]:
+                        with req_lock:
+                            state["contacts_304"] += 1
+                        self._send(b"", "application/json", status=304, extra={"ETag": state["etag"]})
+                        return
+                    body = json.dumps({
+                        "status": 200,
+                        "data": [{"displayName": "ETag Alice", "phoneNumbers": [{"address": "+16305550142"}]}],
+                    }).encode("utf-8")
+                    self._send(body, "application/json", extra={"ETag": state["etag"]})
+                elif parsed.path.startswith("/api/v1/message/"):
+                    mguid = urllib.parse.unquote(parsed.path.split("/api/v1/message/", 1)[1])
+                    found = parent_map.get(mguid)
+                    self._send(json.dumps({"status": 200, "data": found}).encode("utf-8"), "application/json")
+                elif "/api/v1/attachment/" in parsed.path and parsed.path.endswith("/download"):
+                    if state["thumb_delay"] > 0:
+                        time.sleep(state["thumb_delay"])
+                    self._send(TINY_PNG, "image/png")
+                else:
+                    self._send(b'{"status":404}', "application/json", status=404)
+
+            def do_POST(self):
+                parsed = urllib.parse.urlparse(self.path)
+                length = int(self.headers.get("Content-Length") or 0)
+                if length:
+                    self.rfile.read(length)
+                if parsed.path == "/api/v1/chat/query":
+                    self._send(json.dumps({"status": 200, "data": chats_rows}).encode("utf-8"), "application/json")
+                elif parsed.path == "/api/v1/message/query":
+                    self._send(json.dumps({"status": 200, "data": msg_rows}).encode("utf-8"), "application/json")
+                else:
+                    self._send(b'{"status":404}', "application/json", status=404)
+
+        srv = CountingServer(("127.0.0.1", 0), KeepAliveHandler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            # Point config at the HTTP/1.1 server
+            cfg_file = self.cfg_dir / "config.json"
+            cfg_file.write_text(
+                json.dumps({"url": f"http://127.0.0.1:{srv.server_address[1]}", "password": TEST_PASSWORD}),
+                encoding="utf-8",
+            )
+
+            # 1. Cold chats call makes 2 HTTP requests (contacts + chat/query) over 1 TCP connection
+            srv.tcp_connections = 0
+            rc, out, _ = self.run_bridge("chats", "--limit", "10")
+            self.assertEqual(rc, 0)
+            self.assertEqual(out["chats"][0]["title"], "ETag Alice")
+            self.assertEqual(srv.tcp_connections, 1)
+
+            # 2. Expired contacts cache sends If-None-Match and handles 304 Not Modified over 1 TCP connection
+            cache_file = Path(self.env["XDG_CACHE_HOME"]) / "omarchy-imessage" / "contacts.json"
+            cached = json.loads(cache_file.read_text(encoding="utf-8"))
+            cached["fetchedAt"] = 0
+            cache_file.write_text(json.dumps(cached), encoding="utf-8")
+            srv.tcp_connections = 0
+            rc2, out2, _ = self.run_bridge("chats", "--limit", "10")
+            self.assertEqual(rc2, 0)
+            self.assertEqual(out2["chats"][0]["title"], "ETag Alice")
+            self.assertEqual(state["contacts_304"], 1)
+            self.assertEqual(srv.tcp_connections, 1)
+
+            # 3. Failing /api/v1/contact backs off so consecutive polls do not re-fetch contacts
+            cache_file.unlink()
+            state["contacts_gets"] = 0
+            state["fail_contacts"] = True
+            for _ in range(3):
+                rc_f, out_f, _ = self.run_bridge("chats", "--limit", "10")
+                self.assertEqual(rc_f, 0)
+                self.assertTrue(out_f["ok"])
+            self.assertEqual(state["contacts_gets"], 1)
+            state["fail_contacts"] = False
+
+            # 4. messages with 4 out-of-window reply parents makes 5 HTTP calls over 1 TCP connection
+            srv.tcp_connections = 0
+            rc_m, out_m, _ = self.run_bridge("messages", "iMessage;-;+16305550142", "--limit", "20")
+            self.assertEqual(rc_m, 0)
+            self.assertEqual(len(out_m["messages"]), 4)
+            self.assertEqual(srv.tcp_connections, 1)
+
+            # 5. fetch-thumbs with 12 uncached images reuses <= 4 TCP connections (max_workers=4)
+            srv.tcp_connections = 0
+            proc = subprocess.run(
+                [sys.executable, str(BRIDGE), "fetch-thumbs", *[f"ka-thumb-{i}" for i in range(12)]],
+                env=self.env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0)
+            self.assertEqual(len([l for l in proc.stdout.splitlines() if l.strip()]), 12)
+            self.assertLessEqual(srv.tcp_connections, 4)
+
+            # 6. open-attachment prunes ATTACHMENTS_DIR so disk cache stays bounded
+            att_dir = Path(self.env["XDG_CACHE_HOME"]) / "omarchy-imessage" / "attachments"
+            att_dir.mkdir(parents=True, exist_ok=True)
+            for i in range(255):
+                (att_dir / f"full_old_{i:04d}_f.bin").write_bytes(b"abc")
+            rc_open, out_open, _ = self.run_bridge("open-attachment", "att-prune-check", "--name", "doc.pdf")
+            self.assertEqual(rc_open, 0)
+            self.assertTrue(Path(out_open["path"]).is_file())
+            self.assertLessEqual(sum(1 for p in att_dir.iterdir() if p.is_file()), 240)
+
+            # 7. Slow thumb download during chats --notify times out quickly and still sends notification
+            log_file = Path(self.tmp.name) / "notif-slow.jsonl"
+            fake_bin = Path(self.tmp.name) / "fake-notify-slow"
+            fake_bin.write_text(
+                f"#!/usr/bin/env python3\nimport json, sys\n"
+                f"with open({str(log_file)!r}, 'a', encoding='utf-8') as f:\n"
+                f"    f.write(json.dumps(sys.argv[1:]) + '\\n')\n",
+                encoding="utf-8",
+            )
+            os.chmod(fake_bin, 0o755)
+            self.env["OMARCHY_IMESSAGE_NOTIFY_BIN"] = str(fake_bin)
+            # Seed notify baseline
+            self.run_bridge("chats", "--limit", "10", "--notify")
+            # Bump message timestamp with slow uncached thumb
+            chats_rows[0]["lastMessage"]["dateCreated"] = 1797300999000
+            msg_rows[0]["dateCreated"] = 1797300999000
+            state["thumb_delay"] = 3.0
+            t0 = time.monotonic()
+            rc_s, out_s, _ = self.run_bridge("chats", "--limit", "10", "--notify")
+            elapsed = time.monotonic() - t0
+            state["thumb_delay"] = 0.0
+            self.assertEqual(rc_s, 0)
+            self.assertEqual(out_s["notifiedCount"], 1)
+            self.assertLess(elapsed, 2.5)
+            lines = [json.loads(l) for l in log_file.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(len(lines), 1)
+            self.assertNotIn("--image", lines[0])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

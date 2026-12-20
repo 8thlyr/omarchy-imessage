@@ -77,8 +77,11 @@ Panel {
   property var pendingMessages: []
   property var pendingReactions: []
   property var messages: []
-  property var messageCache: ({})
+  property var messageCache: M.createLruCache(M.MAX_CACHED_CHATS)
   property var thumbPaths: ({})
+  property var _thumbOrder: []
+  property var _pendingThumbUpdates: ({})
+  property var _pendingThumbFailed: ({})
   property var thumbFailed: ({})
   property var _activeSend: null
   property var _activeReact: null
@@ -225,6 +228,12 @@ Panel {
 
   // --- chat list fetching --------------------------------------------------
 
+  function updateNowMs(force) {
+    var now = Date.now();
+    if (force || panel.nowMs <= 0 || (now - panel.nowMs) >= 60000)
+      panel.nowMs = now;
+  }
+
   function refreshChats(force) {
     if (panel.previewState !== "")
       return;
@@ -233,7 +242,7 @@ Panel {
     if (!force && panel.chatsFetchedAt > 0 && (Date.now() - panel.chatsFetchedAt) < panel.refetchAfterMs)
       return;
     panel.fetchingChats = true;
-    panel.nowMs = Date.now();
+    panel.updateNowMs(false);
     chatsTimeout.restart();
     var args = ["python3", panel.bridgePath, "chats", "--limit", String(panel.chatLimit)];
     if (panel.notificationsAllowed && !panel.muted)
@@ -283,6 +292,7 @@ Panel {
     }
 
     var shouldRefreshActive = false;
+    var nextActiveChat = panel.activeChat;
     if (panel.activeChat) {
       for (var i = 0; i < nextChats.length; i++) {
         if (nextChats[i].guid === panel.activeChat.guid) {
@@ -296,20 +306,24 @@ Panel {
               shouldRefreshActive = true;
             }
           }
-          panel.activeChat = rowChat;
+          nextActiveChat = rowChat;
           break;
         }
       }
     }
 
-    panel.chats = nextChats;
-    panel.unreadCount = nextUnread;
+    if (nextActiveChat && (!panel.activeChat || !M.chatsEqual([panel.activeChat], [nextActiveChat])))
+      panel.activeChat = nextActiveChat;
+    if (!M.chatsEqual(panel.chats, nextChats))
+      panel.chats = nextChats;
+    if (panel.unreadCount !== nextUnread)
+      panel.unreadCount = nextUnread;
     if (!panel._mutedLoaded && !muteProcess.running) {
       panel.muted = parsed.muted === true;
       panel._mutedLoaded = true;
     }
     panel.chatsFetchedAt = Date.now();
-    panel.nowMs = panel.chatsFetchedAt;
+    panel.updateNowMs(false);
     panel.cursor = Math.max(0, Math.min(panel.cursor, Math.max(0, panel.filteredChats.length - 1)));
     if (shouldRefreshActive)
       panel.refreshMessages(false);
@@ -317,25 +331,30 @@ Panel {
 
   function rebuildThreadMessages() {
     if (!panel.activeChat || !panel.activeChat.guid) {
-      panel.messages = [];
+      if (panel.messages.length > 0)
+        panel.messages = [];
       return;
     }
+    var now = Date.now();
     var merged = M.mergePendingMessages(
       panel.serverMessages,
       panel.pendingMessages,
       panel.activeChat.guid,
-      Date.now()
+      now
     );
     var withReacts = M.applyPendingReactions(
       merged.messages,
       panel.pendingReactions,
       panel.activeChat.guid,
-      Date.now(),
+      now,
       strings.t("tapback.you")
     );
-    panel.messages = withReacts.messages;
-    panel.pendingMessages = merged.pending;
-    panel.pendingReactions = withReacts.pendingReactions;
+    if (!M.messagesEqual(panel.messages, withReacts.messages))
+      panel.messages = withReacts.messages;
+    if (merged.pending !== panel.pendingMessages)
+      panel.pendingMessages = merged.pending;
+    if (withReacts.pendingReactions !== panel.pendingReactions)
+      panel.pendingReactions = withReacts.pendingReactions;
   }
 
   function toggleReactionPicker(messageGuid) {
@@ -515,6 +534,7 @@ Panel {
     // Cancel any stale in-flight fetches from a previously viewed chat
     postSendRefreshTimer.stop();
     messagesTimeout.stop();
+    thumbFlushTimer.stop();
     if (messagesProcess.running)
       messagesProcess.running = false;
     if (thumbsProcess.running)
@@ -522,6 +542,8 @@ Panel {
     panel.fetchingMessages = false;
     panel._thumbsChatGuid = "";
     panel._thumbsInFlight = ({});
+    panel._pendingThumbUpdates = ({});
+    panel._pendingThumbFailed = ({});
     panel.thumbFailed = ({});
 
     panel.composeMode = false;
@@ -535,8 +557,8 @@ Panel {
     panel.stagedFile = null;
     composerField.text = "";
 
-    // Show cached messages immediately while fetching fresh ones
-    var cached = panel.messageCache[chat.guid];
+    // Show cached messages immediately (touching LRU entry) while fetching fresh ones
+    var cached = M.cacheGet(panel.messageCache, chat.guid);
     panel.serverMessages = Array.isArray(cached) ? cached : [];
     panel._stickyBottom = true;
     panel.rebuildThreadMessages();
@@ -553,6 +575,14 @@ Panel {
     var guid = String(chatGuid || "").trim();
     if (guid === "") {
       panel.open();
+      return;
+    }
+    if (panel.activeChat && panel.activeChat.guid === guid && !panel.composeMode) {
+      panel.open();
+      panel.refreshMessages(false);
+      Qt.callLater(function () {
+        composerField.forceActiveFocus();
+      });
       return;
     }
     var found = null;
@@ -578,8 +608,8 @@ Panel {
       };
       panel.refreshChats(true);
     }
-    panel.open();
     panel.openChat(found);
+    panel.open();
   }
 
   function startCompose() {
@@ -667,11 +697,14 @@ Panel {
     panel.noticeText = "";
     postSendRefreshTimer.stop();
     messagesTimeout.stop();
+    thumbFlushTimer.stop();
     messagesProcess.running = false;
     thumbsProcess.running = false;
     panel.fetchingMessages = false;
     panel._thumbsChatGuid = "";
     panel._thumbsInFlight = ({});
+    panel._pendingThumbUpdates = ({});
+    panel._pendingThumbFailed = ({});
     panel.thumbFailed = ({});
     panel.refreshChats(true);
     Qt.callLater(function () {
@@ -732,12 +765,8 @@ Panel {
 
     panel.errorText = "";
     panel.serverMessages = parsed.messages;
-    var nextCache = {};
-    for (var k in panel.messageCache)
-      nextCache[k] = panel.messageCache[k];
-    nextCache[parsed.chatGuid] = parsed.messages;
-    panel.messageCache = nextCache;
-    panel.nowMs = Date.now();
+    M.cacheSet(panel.messageCache, parsed.chatGuid, parsed.messages);
+    panel.updateNowMs(false);
     panel.rebuildThreadMessages();
     var newLastGuid = panel.messages.length > 0 ? panel.messages[panel.messages.length - 1].guid : "";
 
@@ -772,6 +801,8 @@ Panel {
   function fetchMissingThumbs() {
     if (panel.previewState !== "" || !panel.activeChat)
       return;
+    if (thumbFlushTimer.running)
+      panel.flushThumbUpdates();
     var missing = M.collectMissingThumbGuids(panel.messages, panel.thumbPaths, panel.thumbFailed, 24);
     if (missing.length === 0)
       return;
@@ -798,6 +829,26 @@ Panel {
     thumbsProcess.running = true;
   }
 
+  function flushThumbUpdates() {
+    thumbFlushTimer.stop();
+    var updates = panel._pendingThumbUpdates;
+    var failed = panel._pendingThumbFailed;
+    var hasUpdates = updates && Object.keys(updates).length > 0;
+    var hasFailed = failed && Object.keys(failed).length > 0;
+    if (hasUpdates) {
+      panel._pendingThumbUpdates = ({});
+      var res = M.cachePutMap(panel.thumbPaths, panel._thumbOrder, updates, M.MAX_CACHED_THUMBS);
+      panel._thumbOrder = res.order;
+      if (res.changed)
+        panel.thumbPaths = res.map;
+    }
+    if (hasFailed) {
+      panel._pendingThumbFailed = ({});
+      var nextFailed = Object.assign({}, panel.thumbFailed, failed);
+      panel.thumbFailed = nextFailed;
+    }
+  }
+
   function handleThumbLine(line) {
     var trimmed = String(line || "").trim();
     if (trimmed === "")
@@ -812,13 +863,16 @@ Panel {
     if (guid === "")
       return;
     if (item.ok && item.thumbPath) {
-      var nextPaths = Object.assign({}, panel.thumbPaths);
-      nextPaths[guid] = String(item.thumbPath);
-      panel.thumbPaths = nextPaths;
-    } else {
-      var nextFailed = Object.assign({}, panel.thumbFailed);
-      nextFailed[guid] = true;
-      panel.thumbFailed = nextFailed;
+      var p = String(item.thumbPath);
+      if (panel.thumbPaths[guid] !== p) {
+        panel._pendingThumbUpdates[guid] = p;
+        if (!thumbFlushTimer.running)
+          thumbFlushTimer.start();
+      }
+    } else if (panel.thumbFailed[guid] !== true) {
+      panel._pendingThumbFailed[guid] = true;
+      if (!thumbFlushTimer.running)
+        thumbFlushTimer.start();
     }
   }
 
@@ -1329,6 +1383,13 @@ Panel {
   }
 
   Timer {
+    id: thumbFlushTimer
+    interval: 32
+    repeat: false
+    onTriggered: panel.flushThumbUpdates()
+  }
+
+  Timer {
     id: openAttTimeout
     interval: 65 * 1000
     onTriggered: {
@@ -1451,6 +1512,7 @@ Panel {
     }
     stderr: StdioCollector { waitForEnd: true }
     onExited: function () {
+      panel.flushThumbUpdates();
       panel._thumbsInFlight = ({});
     }
   }
@@ -2958,9 +3020,7 @@ Panel {
     Text {
       visible: msgRow.showTimestamp && msgRow.msg.dateMs > 0
       width: parent.width
-      text: M.formatRelativeTime(msgRow.msg.dateMs, panel.nowMs, panel.dateLocale)
-        + (msgRow.msg.dateMs > 0 && M.formatRelativeTime(msgRow.msg.dateMs, panel.nowMs, panel.dateLocale) !== M.formatBubbleTime(msgRow.msg.dateMs, panel.dateLocale)
-          ? " · " + M.formatBubbleTime(msgRow.msg.dateMs, panel.dateLocale) : "")
+      text: M.formatTimestampHeader(msgRow.msg.dateMs, panel.nowMs, panel.dateLocale)
       textFormat: Text.PlainText
       color: panel.dim
       font.family: panel.fontFamily
