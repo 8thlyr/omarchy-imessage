@@ -100,22 +100,31 @@ fi
 
 if [[ -n "$imessage_box_dir" ]]; then
   box_abs=$(cd -- "$imessage_box_dir" && pwd)
-  pw_candidate="$box_abs/state/secrets/bluebubbles-password"
+  state_dir="$box_abs/state"
+  bind_addr="127.0.0.1"
+  bb_port="1234"
+  if [[ -f "$box_abs/box.conf" ]]; then
+    parsed_state=$(grep -E '^STATE_DIR=' "$box_abs/box.conf" | tail -n1 | cut -d= -f2- | sed 's/#.*//' | tr -d "\"'[:space:]" || true)
+    if [[ -n "$parsed_state" ]]; then
+      if [[ "$parsed_state" == /* ]]; then
+        state_dir="$parsed_state"
+      else
+        state_dir="$box_abs/$parsed_state"
+      fi
+    fi
+    parsed_bind=$(grep -E '^BIND_ADDR=' "$box_abs/box.conf" | tail -n1 | cut -d= -f2- | sed 's/#.*//' | tr -d "\"'[:space:]" || true)
+    parsed_port=$(grep -E '^BB_PORT=' "$box_abs/box.conf" | tail -n1 | cut -d= -f2- | sed 's/#.*//' | tr -d "\"'[:space:]" || true)
+    if [[ -n "$parsed_bind" && "$parsed_bind" != "0.0.0.0" ]]; then
+      bind_addr="$parsed_bind"
+    fi
+    if [[ -n "$parsed_port" ]]; then
+      bb_port="$parsed_port"
+    fi
+  fi
+  pw_candidate="$state_dir/secrets/bluebubbles-password"
   [[ -f "$pw_candidate" ]] || { echo "Password file not found: $pw_candidate" >&2; exit 1; }
   bb_password_file="$pw_candidate"
   if [[ -z "$bb_url" ]]; then
-    bind_addr="127.0.0.1"
-    bb_port="1234"
-    if [[ -f "$box_abs/box.conf" ]]; then
-      parsed_bind=$(grep -E '^BIND_ADDR=' "$box_abs/box.conf" | tail -n1 | cut -d= -f2- | tr -d "\"'[:space:]" || true)
-      parsed_port=$(grep -E '^BB_PORT=' "$box_abs/box.conf" | tail -n1 | cut -d= -f2- | tr -d "\"'[:space:]" || true)
-      if [[ -n "$parsed_bind" && "$parsed_bind" != "0.0.0.0" ]]; then
-        bind_addr="$parsed_bind"
-      fi
-      if [[ -n "$parsed_port" ]]; then
-        bb_port="$parsed_port"
-      fi
-    fi
     bb_url="http://${bind_addr}:${bb_port}"
   fi
 fi

@@ -44,6 +44,8 @@ Panel {
   readonly property string bellOffGlyph: "󰂛"
   readonly property string composeGlyph: "󰤌"
   readonly property string contactsGlyph: "󰛋"
+  readonly property string searchGlyph: "󰍉"
+  readonly property string replyGlyph: "󰑚"
   readonly property string reactGlyph: "󰇵"
   readonly property string heartGlyph: "󰋑"
   readonly property string thumbUpGlyph: "󰔓"
@@ -51,7 +53,7 @@ Panel {
   readonly property var tapbackTypes: ["love", "like", "dislike", "laugh", "emphasize", "question"]
 
   readonly property string bridgePath: decodeURIComponent(String(Qt.resolvedUrl("bridge.py")).replace(/^file:\/\//, ""))
-  readonly property int chatLimit: 10
+  readonly property int chatLimit: 15
   readonly property int messageLimit: 30
   readonly property int refetchAfterMs: 5 * 1000
   readonly property bool notificationsAllowed: panel.setting("notifications", true) !== false
@@ -83,11 +85,19 @@ Panel {
   property int _postSendAttempts: 0
   property bool _stickyBottom: true
   property string reactingMessageGuid: ""
+  property var replyingTo: null
+  property string highlightedMessageGuid: ""
+  property bool inboxSearchOpen: false
+  property string inboxFilter: ""
+  property int composeSuggestionIndex: 0
+  property string _thumbsChatGuid: ""
+  property var _thumbsInFlight: ({})
 
   property bool fetchingChats: false
   property bool fetchingMessages: false
   property bool sending: false
   property bool reacting: false
+  property bool openingAttachment: false
   property bool filePicking: false
   property bool importingContacts: false
   property bool pasting: false
@@ -139,6 +149,8 @@ Panel {
   readonly property var composeSuggestions: panel.composeMode
     ? M.filterSuggestions(composeToField.text, panel.chats, panel.contacts, 4)
     : []
+
+  readonly property var filteredChats: M.filterChats(panel.chats, panel.inboxFilter)
 
   // --- error mapping -------------------------------------------------------
 
@@ -259,25 +271,48 @@ Panel {
       return;
     }
     panel.errorText = "";
-    panel.chats = parsed.chats;
-    panel.unreadCount = parsed.unreadCount;
+    var nextChats = parsed.chats.slice();
+    var nextUnread = parsed.unreadCount;
+    var activeLatestLoadedMs = 0;
+    if (panel.opened && panel.activeChat && panel.activeChat.guid) {
+      for (var m = 0; m < panel.serverMessages.length; m++) {
+        var dm = Number(panel.serverMessages[m].dateMs) || 0;
+        if (dm > activeLatestLoadedMs)
+          activeLatestLoadedMs = dm;
+      }
+    }
+
+    var shouldRefreshActive = false;
+    if (panel.activeChat) {
+      for (var i = 0; i < nextChats.length; i++) {
+        if (nextChats[i].guid === panel.activeChat.guid) {
+          var rowChat = nextChats[i];
+          if (panel.opened && activeLatestLoadedMs > 0) {
+            if (rowChat.lastDateMs <= activeLatestLoadedMs && rowChat.unread) {
+              rowChat = Object.assign({}, rowChat, { unread: false });
+              nextChats[i] = rowChat;
+              nextUnread = Math.max(0, nextUnread - 1);
+            } else if (rowChat.lastDateMs > activeLatestLoadedMs && !panel.sending) {
+              shouldRefreshActive = true;
+            }
+          }
+          panel.activeChat = rowChat;
+          break;
+        }
+      }
+    }
+
+    panel.chats = nextChats;
+    panel.unreadCount = nextUnread;
     if (!panel._mutedLoaded && !muteProcess.running) {
       panel.muted = parsed.muted === true;
       panel._mutedLoaded = true;
     }
     panel.chatsFetchedAt = Date.now();
     panel.nowMs = panel.chatsFetchedAt;
-    panel.cursor = Math.max(0, Math.min(panel.cursor, Math.max(0, parsed.chats.length - 1)));
-
-    // Keep activeChat title/subtitle fresh if a rename or new message arrived
-    if (panel.activeChat) {
-      for (var i = 0; i < parsed.chats.length; i++) {
-        if (parsed.chats[i].guid === panel.activeChat.guid) {
-          panel.activeChat = parsed.chats[i];
-          break;
-        }
-      }
-    }
+    panel.cursor = Math.max(0, Math.min(panel.cursor, Math.max(0, panel.filteredChats.length - 1)));
+    if (shouldRefreshActive)
+      panel.refreshMessages(false);
   }
 
   function rebuildThreadMessages() {
@@ -391,15 +426,110 @@ Panel {
     reactProcess.running = true;
   }
 
+  // --- inline reply & thread navigation ------------------------------------
+
+  function startReply(msg) {
+    if (!msg || !msg.guid || msg.pending === true)
+      return;
+    var snippet = String(msg.text || "").trim();
+    if (snippet === "" && Array.isArray(msg.attachments) && msg.attachments.length > 0) {
+      var att = msg.attachments[0];
+      var kind = M.attachmentKind(att);
+      if (kind === "image")
+        snippet = "[Image]";
+      else if (kind === "video")
+        snippet = "[Video]";
+      else
+        snippet = "[" + String(att.name || "Attachment") + "]";
+    }
+    var sender = msg.isFromMe === true
+      ? strings.t("reply.you")
+      : (String(msg.senderName || "").trim() || (panel.activeChat ? String(panel.activeChat.title || "") : ""));
+    panel.replyingTo = {
+      guid: String(msg.guid),
+      senderName: sender || strings.t("reply.you"),
+      text: snippet || "Message",
+      isFromMe: msg.isFromMe === true
+    };
+    panel.reactingMessageGuid = "";
+    Qt.callLater(function () {
+      composerField.forceActiveFocus();
+    });
+  }
+
+  function jumpToMessage(guid) {
+    var target = String(guid || "").trim();
+    if (target === "" || !threadFlick || !msgRepeater)
+      return;
+    var foundIdx = -1;
+    for (var i = 0; i < panel.messages.length; i++) {
+      if (panel.messages[i] && panel.messages[i].guid === target) {
+        foundIdx = i;
+        break;
+      }
+    }
+    if (foundIdx < 0 || foundIdx >= msgRepeater.count)
+      return;
+    var row = msgRepeater.itemAt(foundIdx);
+    if (!row)
+      return;
+    var top = row.mapToItem(threadFlick.contentItem, 0, 0).y;
+    var desired = Math.max(0, top - Math.round((threadFlick.height - row.height) / 2));
+    var maxY = Math.max(0, threadFlick.contentHeight - threadFlick.height);
+    threadFlick.contentY = Math.min(maxY, desired);
+    panel.highlightedMessageGuid = target;
+    highlightTimer.restart();
+  }
+
+  function scrollThreadBy(delta) {
+    if (!threadFlick)
+      return;
+    var maxY = Math.max(0, threadFlick.contentHeight - threadFlick.height);
+    threadFlick.contentY = Math.max(0, Math.min(maxY, threadFlick.contentY + delta));
+  }
+
+  function toggleInboxSearch() {
+    if (panel.inboxSearchOpen) {
+      panel.inboxSearchOpen = false;
+      panel.inboxFilter = "";
+      inboxFilterField.text = "";
+      panel.cursor = 0;
+      Qt.callLater(function () {
+        keys.forceActiveFocus();
+      });
+    } else {
+      panel.inboxSearchOpen = true;
+      panel.cursorActive = true;
+      panel.cursor = 0;
+      Qt.callLater(function () {
+        inboxFilterField.forceActiveFocus();
+      });
+    }
+  }
+
   // --- thread fetching & navigation ----------------------------------------
 
   function openChat(chat) {
     if (!chat || !chat.guid)
       return;
+    // Cancel any stale in-flight fetches from a previously viewed chat
+    postSendRefreshTimer.stop();
+    messagesTimeout.stop();
+    if (messagesProcess.running)
+      messagesProcess.running = false;
+    if (thumbsProcess.running)
+      thumbsProcess.running = false;
+    panel.fetchingMessages = false;
+    panel._thumbsChatGuid = "";
+    panel._thumbsInFlight = ({});
+    panel.thumbFailed = ({});
+
     panel.composeMode = false;
     panel.activeChat = chat;
     panel.renaming = false;
     panel.reactingMessageGuid = "";
+    panel.replyingTo = null;
+    panel.highlightedMessageGuid = "";
     panel.errorText = "";
     panel.noticeText = "";
     panel.stagedFile = null;
@@ -456,8 +586,10 @@ Panel {
     panel.activeChat = null;
     panel.composeMode = true;
     panel.composeService = "iMessage";
+    panel.composeSuggestionIndex = 0;
     panel.renaming = false;
     panel.reactingMessageGuid = "";
+    panel.replyingTo = null;
     panel.errorText = "";
     panel.noticeText = "";
     panel.stagedFile = null;
@@ -528,16 +660,25 @@ Panel {
     panel.composeMode = false;
     panel.renaming = false;
     panel.reactingMessageGuid = "";
+    panel.replyingTo = null;
+    panel.highlightedMessageGuid = "";
     panel.stagedFile = null;
     panel.errorText = "";
     panel.noticeText = "";
     postSendRefreshTimer.stop();
+    messagesTimeout.stop();
     messagesProcess.running = false;
     thumbsProcess.running = false;
     panel.fetchingMessages = false;
+    panel._thumbsChatGuid = "";
+    panel._thumbsInFlight = ({});
+    panel.thumbFailed = ({});
     panel.refreshChats(true);
     Qt.callLater(function () {
-      keys.forceActiveFocus();
+      if (panel.inboxSearchOpen)
+        inboxFilterField.forceActiveFocus();
+      else
+        keys.forceActiveFocus();
     });
   }
 
@@ -634,8 +775,25 @@ Panel {
     var missing = M.collectMissingThumbGuids(panel.messages, panel.thumbPaths, panel.thumbFailed, 24);
     if (missing.length === 0)
       return;
+    var chatGuid = String(panel.activeChat.guid || "");
+    if (thumbsProcess.running && panel._thumbsChatGuid === chatGuid) {
+      var hasNew = false;
+      for (var i = 0; i < missing.length; i++) {
+        if (!panel._thumbsInFlight[missing[i]]) {
+          hasNew = true;
+          break;
+        }
+      }
+      if (!hasNew)
+        return;
+    }
     if (thumbsProcess.running)
       thumbsProcess.running = false;
+    var nextInFlight = {};
+    for (var j = 0; j < missing.length; j++)
+      nextInFlight[missing[j]] = true;
+    panel._thumbsChatGuid = chatGuid;
+    panel._thumbsInFlight = nextInFlight;
     thumbsProcess.command = ["python3", panel.bridgePath, "fetch-thumbs"].concat(missing);
     thumbsProcess.running = true;
   }
@@ -681,6 +839,8 @@ Panel {
     var text = String(composerField.text || "").trim();
     var fileObj = panel.stagedFile;
     var filePath = fileObj ? String(fileObj.path || "") : "";
+    var replyObj = panel.replyingTo;
+    var replyGuid = replyObj ? String(replyObj.guid || "") : "";
     if (text === "" && filePath === "")
       return;
 
@@ -696,6 +856,7 @@ Panel {
       fileMime: fileObj ? String(fileObj.mimeType || "") : "",
       fileKind: fileObj ? M.attachmentKind(fileObj) : "file",
       isImage: fileObj ? (fileObj.isImage === true) : false,
+      replyTo: replyObj,
       sentAtMs: now,
       dateMs: now,
       confirmed: false,
@@ -707,11 +868,13 @@ Panel {
       localId: localId,
       chatGuid: panel.activeChat.guid,
       text: text,
-      stagedFile: fileObj
+      stagedFile: fileObj,
+      replyTo: replyObj
     };
     panel.pendingMessages = panel.pendingMessages.concat([pendingItem]);
     composerField.text = "";
     panel.stagedFile = null;
+    panel.replyingTo = null;
     panel.nowMs = now;
     panel.rebuildThreadMessages();
     panel.scrollThreadToBottom();
@@ -720,7 +883,7 @@ Panel {
     panel.errorText = "";
     panel.noticeText = "";
     sendTimeout.restart();
-    sendProcess.command = [
+    var sendArgs = [
       "python3",
       panel.bridgePath,
       "send",
@@ -730,6 +893,10 @@ Panel {
       "--file",
       filePath
     ];
+    if (replyGuid !== "") {
+      sendArgs.push("--reply-to", replyGuid);
+    }
+    sendProcess.command = sendArgs;
     sendProcess.running = true;
   }
 
@@ -790,8 +957,12 @@ Panel {
   }
 
   function openAttachment(att) {
-    if (!att || !att.guid || openAttProcess.running)
+    if (!att || !att.guid || panel.openingAttachment || openAttProcess.running)
       return;
+    panel.openingAttachment = true;
+    panel.errorText = "";
+    panel.showNotice(strings.t("status.openingAttachment").arg(String(att.name || "attachment")));
+    openAttTimeout.restart();
     openAttProcess.command = [
       "python3",
       panel.bridgePath,
@@ -843,13 +1014,13 @@ Panel {
   // --- keyboard cursor for inbox -------------------------------------------
 
   function moveCursor(delta) {
-    if (panel.activeChat || panel.chats.length === 0)
+    if (panel.activeChat || panel.filteredChats.length === 0)
       return;
     if (!panel.cursorActive) {
       panel.cursorActive = true;
       return;
     }
-    panel.cursor = Math.max(0, Math.min(panel.chats.length - 1, panel.cursor + delta));
+    panel.cursor = Math.max(0, Math.min(panel.filteredChats.length - 1, panel.cursor + delta));
     panel.scrollInboxCursorIntoView();
   }
 
@@ -876,8 +1047,10 @@ Panel {
   onOpenedChanged: {
     if (panel.opened)
       panel.onOpen();
-    else
+    else {
       panel.reactingMessageGuid = "";
+      panel.highlightedMessageGuid = "";
+    }
   }
 
   function onOpen() {
@@ -892,13 +1065,16 @@ Panel {
         composerField.forceActiveFocus();
       });
     } else {
-      panel.cursorActive = false;
+      panel.cursorActive = panel.inboxSearchOpen;
       panel.cursor = 0;
       if (inboxFlick)
         inboxFlick.contentY = 0;
       panel.refreshChats(false);
       Qt.callLater(function () {
-        keys.forceActiveFocus();
+        if (panel.inboxSearchOpen)
+          inboxFilterField.forceActiveFocus();
+        else
+          keys.forceActiveFocus();
       });
     }
   }
@@ -946,7 +1122,7 @@ Panel {
     panel.errorText = "";
     panel.noticeText = "";
 
-    if (panel.previewState === "thread" || panel.previewState === "thread-react") {
+    if (panel.previewState === "thread" || panel.previewState === "thread-react" || panel.previewState === "thread-reply") {
       panel.composeMode = false;
       panel.activeChat = demoChats[0];
       panel.stagedFile = null;
@@ -960,38 +1136,83 @@ Panel {
           text: "Finally got iMessage running natively in the Omarchy bar",
           isFromMe: true,
           dateMs: now - 1800000,
+          dateDeliveredMs: now - 1798000,
+          dateReadMs: now - 1700000,
           senderName: "",
           attachments: [],
           reactions: [
             { type: "like", count: 2, fromMe: false, senders: ["Noah", "Sam"], emoji: "" },
             { type: "love", count: 1, fromMe: true, senders: ["You"], emoji: "" }
-          ]
+          ],
+          replyTo: null
         },
         {
           guid: "m2",
           text: "Wait with zero Mac mini on the desk?",
           isFromMe: false,
           dateMs: now - 1650000,
+          dateDeliveredMs: 0,
+          dateReadMs: 0,
           senderName: "Noah",
           attachments: [],
           reactions: [
             { type: "laugh", count: 1, fromMe: true, senders: ["You"], emoji: "" }
-          ]
+          ],
+          replyTo: {
+            guid: "m1",
+            senderName: "You",
+            text: "Finally got iMessage running natively in the Omarchy bar",
+            isFromMe: true
+          }
         },
-        { guid: "m3", text: "https://github.com/8thlyr/imessage-box", isFromMe: true, dateMs: now - 1500000, senderName: "", attachments: [], reactions: [] },
+        {
+          guid: "m3",
+          text: "https://github.com/8thlyr/imessage-box",
+          isFromMe: true,
+          dateMs: now - 1500000,
+          dateDeliveredMs: now - 1498000,
+          dateReadMs: now - 1450000,
+          senderName: "",
+          attachments: [],
+          reactions: [],
+          replyTo: null
+        },
         {
           guid: "m4",
           text: "Fresh desk setup before the morning coffee",
           isFromMe: false,
           dateMs: now - 120000,
+          dateDeliveredMs: 0,
+          dateReadMs: 0,
           senderName: "Sam",
           attachments: photoAtt,
           reactions: [
             { type: "emphasize", count: 1, fromMe: false, senders: ["Noah"], emoji: "" }
-          ]
+          ],
+          replyTo: null
+        },
+        {
+          guid: "m5",
+          text: "Cleanest desk setup yet",
+          isFromMe: true,
+          dateMs: now - 60000,
+          dateDeliveredMs: now - 59000,
+          dateReadMs: now - 45000,
+          senderName: "",
+          attachments: [],
+          reactions: [],
+          replyTo: {
+            guid: "m4",
+            senderName: "Sam",
+            text: "Fresh desk setup before the morning coffee",
+            isFromMe: false
+          }
         }
       ];
       panel.reactingMessageGuid = panel.previewState === "thread-react" ? "m2" : "";
+      panel.replyingTo = panel.previewState === "thread-reply"
+        ? { guid: "m2", senderName: "Noah", text: "Wait with zero Mac mini on the desk?", isFromMe: false }
+        : null;
       panel.rebuildThreadMessages();
       panel.open();
       panel.scrollThreadToBottom();
@@ -999,16 +1220,22 @@ Panel {
       panel.activeChat = null;
       panel.composeMode = true;
       panel.composeService = "iMessage";
+      panel.composeSuggestionIndex = 0;
       composeToField.text = "Mom";
       composeMsgField.text = "See you Sunday at 6!";
       panel.stagedFile = panel.previewPhotoPath !== ""
         ? { path: panel.previewPhotoPath, name: "desk-coffee.png", size: 245760, isImage: true }
         : null;
       panel.open();
-    } else if (panel.previewState === "inbox") {
+    } else if (panel.previewState === "inbox" || panel.previewState === "inbox-search") {
       panel.composeMode = false;
       panel.activeChat = null;
       panel.stagedFile = null;
+      panel.inboxSearchOpen = panel.previewState === "inbox-search";
+      panel.inboxFilter = panel.previewState === "inbox-search" ? "bike" : "";
+      inboxFilterField.text = panel.inboxFilter;
+      panel.cursorActive = panel.inboxSearchOpen;
+      panel.cursor = 0;
       panel.open();
     }
   }
@@ -1096,6 +1323,24 @@ Panel {
   }
 
   Timer {
+    id: highlightTimer
+    interval: 1200
+    onTriggered: panel.highlightedMessageGuid = ""
+  }
+
+  Timer {
+    id: openAttTimeout
+    interval: 65 * 1000
+    onTriggered: {
+      if (!panel.openingAttachment)
+        return;
+      panel.openingAttachment = false;
+      openAttProcess.running = false;
+      panel.errorText = strings.t("error.timeout");
+    }
+  }
+
+  Timer {
     id: chatsTimeout
     interval: 20 * 1000
     onTriggered: {
@@ -1132,10 +1377,14 @@ Panel {
       panel._activeSend = null;
       if (active) {
         panel.removePending(active.localId);
-        if (String(composerField.text || "") === "" && active.text)
-          composerField.text = active.text;
-        if (panel.stagedFile === null && active.stagedFile)
-          panel.stagedFile = active.stagedFile;
+        if (panel.activeChat && panel.activeChat.guid === active.chatGuid) {
+          if (String(composerField.text || "") === "" && active.text)
+            composerField.text = active.text;
+          if (panel.stagedFile === null && active.stagedFile)
+            panel.stagedFile = active.stagedFile;
+          if (panel.replyingTo === null && active.replyTo)
+            panel.replyingTo = active.replyTo;
+        }
       }
       panel.errorText = strings.t("error.timeout");
     }
@@ -1201,6 +1450,9 @@ Panel {
       }
     }
     stderr: StdioCollector { waitForEnd: true }
+    onExited: function () {
+      panel._thumbsInFlight = ({});
+    }
   }
 
   Process {
@@ -1247,10 +1499,14 @@ Panel {
       } else {
         if (active) {
           panel.removePending(active.localId);
-          if (String(composerField.text || "") === "" && active.text)
-            composerField.text = active.text;
-          if (panel.stagedFile === null && active.stagedFile)
-            panel.stagedFile = active.stagedFile;
+          if (panel.activeChat && panel.activeChat.guid === active.chatGuid) {
+            if (String(composerField.text || "") === "" && active.text)
+              composerField.text = active.text;
+            if (panel.stagedFile === null && active.stagedFile)
+              panel.stagedFile = active.stagedFile;
+            if (panel.replyingTo === null && active.replyTo)
+              panel.replyingTo = active.replyTo;
+          }
         }
         panel.errorText = errCode === "send" ? strings.t("error.send") : panel.errorMessage(errCode, errDetail);
       }
@@ -1452,15 +1708,23 @@ Panel {
     stdout: StdioCollector { id: openAttOut; waitForEnd: true }
     stderr: StdioCollector { waitForEnd: true }
     onExited: function (exitCode) {
-      if (exitCode !== 0)
-        return;
+      panel.openingAttachment = false;
+      openAttTimeout.stop();
+      var parsed = null;
       try {
-        var parsed = M.parseJson(openAttOut.text);
-        if (parsed.ok && parsed.path) {
-          xdgOpenProcess.command = ["xdg-open", String(parsed.path)];
-          xdgOpenProcess.running = true;
-        }
-      } catch (_e) {}
+        parsed = M.parseJson(openAttOut.text);
+      } catch (_e) {
+        parsed = null;
+      }
+      if (exitCode === 0 && parsed && parsed.ok && parsed.path) {
+        panel.errorText = "";
+        xdgOpenProcess.command = ["xdg-open", String(parsed.path)];
+        xdgOpenProcess.running = true;
+      } else {
+        var errCode = parsed && parsed.error ? parsed.error : "";
+        var errDetail = parsed && parsed.detail ? String(parsed.detail) : "";
+        panel.errorText = errCode !== "" ? panel.errorMessage(errCode, errDetail) : strings.t("error.attachment");
+      }
     }
   }
 
@@ -1519,7 +1783,11 @@ Panel {
     bar: panel.bar
     open: panel.opened
     yielding: panel.filePicking
-    focusTarget: panel.composeMode ? composeToField : (panel.activeChat ? composerField : keys)
+    focusTarget: panel.composeMode
+      ? composeToField
+      : (panel.activeChat
+        ? composerField
+        : (panel.inboxSearchOpen ? inboxFilterField : keys))
     contentWidth: popout.fittedContentWidth(Style.space(420))
     contentHeight: popout.fittedContentHeight(body.implicitHeight, Style.space(580))
 
@@ -1528,12 +1796,20 @@ Panel {
 
       anchors.fill: parent
       focus: true
-      blocked: composerField.activeFocus || renameField.activeFocus || composeToField.activeFocus || composeMsgField.activeFocus
+      blocked: composerField.activeFocus
+        || renameField.activeFocus
+        || composeToField.activeFocus
+        || composeMsgField.activeFocus
+        || inboxFilterField.activeFocus
       onCloseRequested: {
         if (panel.reactingMessageGuid !== "")
           panel.reactingMessageGuid = "";
+        else if (panel.replyingTo !== null)
+          panel.replyingTo = null;
         else if (panel.composeMode || panel.activeChat)
           panel.backToInbox();
+        else if (panel.inboxSearchOpen)
+          panel.toggleInboxSearch();
         else
           panel.close();
       }
@@ -1545,17 +1821,24 @@ Panel {
           panel.moveCursor(dy);
       }
       onActivateRequested: {
-        if (!panel.composeMode && !panel.activeChat && panel.cursorActive && panel.cursor >= 0 && panel.cursor < panel.chats.length)
-          panel.openChat(panel.chats[panel.cursor]);
+        if (!panel.composeMode && !panel.activeChat && panel.cursorActive && panel.cursor >= 0 && panel.cursor < panel.filteredChats.length)
+          panel.openChat(panel.filteredChats[panel.cursor]);
       }
       onTextKey: function (text) {
-        if (text === "n" && !panel.composeMode && !panel.activeChat) {
+        if (text === "/" && !panel.composeMode && !panel.activeChat) {
+          if (!panel.inboxSearchOpen)
+            panel.toggleInboxSearch();
+          else
+            inboxFilterField.forceActiveFocus();
+        } else if (text === "n" && !panel.composeMode && !panel.activeChat) {
           panel.startCompose();
         } else if (text === "r") {
-          if (panel.activeChat)
+          if (panel.activeChat) {
+            panel.thumbFailed = ({});
             panel.refreshMessages(false);
-          else if (!panel.composeMode)
+          } else if (!panel.composeMode) {
             panel.refreshChats(true);
+          }
         }
       }
 
@@ -1595,6 +1878,14 @@ Panel {
                 spacing: Style.space(4)
 
                 PanelActionButton {
+                  iconText: panel.searchGlyph
+                  tooltipText: M.neutralize(panel.inboxSearchOpen ? strings.t("action.clearSearch") : strings.t("action.search"))
+                  foreground: panel.inboxSearchOpen ? panel.accent : panel.foreground
+                  fontFamily: panel.fontFamily
+                  onClicked: panel.toggleInboxSearch()
+                }
+
+                PanelActionButton {
                   iconText: panel.composeGlyph
                   tooltipText: M.neutralize(strings.t("action.newMessage"))
                   foreground: panel.foreground
@@ -1623,6 +1914,61 @@ Panel {
             }
           }
 
+          RowLayout {
+            visible: panel.inboxSearchOpen
+            width: parent.width
+            spacing: Style.space(6)
+
+            TextField {
+              id: inboxFilterField
+
+              Layout.fillWidth: true
+              placeholderText: strings.t("search.placeholder")
+              foreground: panel.foreground
+              accent: panel.accent
+              hasCursor: activeFocus
+              onTextChanged: {
+                panel.inboxFilter = text;
+                panel.cursor = 0;
+                panel.cursorActive = true;
+              }
+              onAccepted: {
+                if (panel.filteredChats.length > 0) {
+                  var idx = Math.max(0, Math.min(panel.cursor, panel.filteredChats.length - 1));
+                  panel.openChat(panel.filteredChats[idx]);
+                }
+              }
+              Keys.onDownPressed: function (event) {
+                panel.moveCursor(1);
+                event.accepted = true;
+              }
+              Keys.onUpPressed: function (event) {
+                panel.moveCursor(-1);
+                event.accepted = true;
+              }
+              Keys.onEscapePressed: function (event) {
+                if (inboxFilterField.text !== "") {
+                  inboxFilterField.text = "";
+                } else {
+                  panel.toggleInboxSearch();
+                }
+                event.accepted = true;
+              }
+            }
+
+            PanelActionButton {
+              visible: inboxFilterField.text !== ""
+              iconText: panel.closeGlyph
+              tooltipText: M.neutralize(strings.t("action.clearSearch"))
+              foreground: panel.foreground
+              fontFamily: panel.fontFamily
+              onClicked: {
+                inboxFilterField.text = "";
+                inboxFilterField.forceActiveFocus();
+              }
+            }
+          }
+
           Text {
             width: parent.width
             visible: panel.errorText !== ""
@@ -1636,8 +1982,10 @@ Panel {
 
           Text {
             width: parent.width
-            visible: panel.chats.length === 0
-            text: panel.fetchingChats ? strings.t("empty.loading") : strings.t("empty.none")
+            visible: panel.filteredChats.length === 0
+            text: panel.chats.length === 0
+              ? (panel.fetchingChats ? strings.t("empty.loading") : strings.t("empty.none"))
+              : strings.t("search.noMatches")
             textFormat: Text.PlainText
             color: panel.dim
             font.family: panel.fontFamily
@@ -1648,7 +1996,7 @@ Panel {
           Flickable {
             id: inboxFlick
 
-            visible: panel.chats.length > 0
+            visible: panel.filteredChats.length > 0
             width: parent.width
             height: Math.min(contentHeight, Style.space(486))
             contentWidth: width
@@ -1688,12 +2036,14 @@ Panel {
 
               Repeater {
                 id: chatRepeater
-                model: panel.chats
+                model: panel.filteredChats
 
                 ChatRow {
                   required property var modelData
+                  required property int index
                   width: chatListColumn.width
                   chat: modelData
+                  rowIndex: index
                 }
               }
             }
@@ -1760,7 +2110,37 @@ Panel {
             accent: panel.accent
             enabled: !panel.sending
             hasCursor: activeFocus
-            onAccepted: composeMsgField.forceActiveFocus()
+            onTextChanged: panel.composeSuggestionIndex = 0
+            onAccepted: {
+              if (panel.composeSuggestions.length > 0) {
+                var idx = Math.max(0, Math.min(panel.composeSuggestionIndex, panel.composeSuggestions.length - 1));
+                panel.applySuggestion(panel.composeSuggestions[idx]);
+              } else {
+                composeMsgField.forceActiveFocus();
+              }
+            }
+            Keys.onDownPressed: function (event) {
+              if (panel.composeSuggestions.length > 0) {
+                panel.composeSuggestionIndex = (panel.composeSuggestionIndex + 1) % panel.composeSuggestions.length;
+                event.accepted = true;
+              }
+            }
+            Keys.onUpPressed: function (event) {
+              if (panel.composeSuggestions.length > 0) {
+                panel.composeSuggestionIndex = (panel.composeSuggestionIndex - 1 + panel.composeSuggestions.length) % panel.composeSuggestions.length;
+                event.accepted = true;
+              }
+            }
+            Keys.onTabPressed: function (event) {
+              if (panel.composeSuggestions.length > 0) {
+                var idx = Math.max(0, Math.min(panel.composeSuggestionIndex, panel.composeSuggestions.length - 1));
+                panel.applySuggestion(panel.composeSuggestions[idx]);
+                event.accepted = true;
+              } else {
+                composeMsgField.forceActiveFocus();
+                event.accepted = true;
+              }
+            }
             Keys.onEscapePressed: function (event) {
               panel.backToInbox();
               event.accepted = true;
@@ -1789,16 +2169,17 @@ Panel {
                 id: sugRow
 
                 required property var modelData
+                required property int index
                 width: parent.width
                 foreground: panel.foreground
+                hasCursor: index === panel.composeSuggestionIndex
                 implicitHeight: sugContent.implicitHeight + Style.space(10)
 
                 MouseArea {
                   anchors.fill: parent
                   hoverEnabled: true
                   cursorShape: Qt.PointingHandCursor
-                  onEntered: sugRow.hasCursor = true
-                  onExited: sugRow.hasCursor = false
+                  onEntered: panel.composeSuggestionIndex = sugRow.index
                   onClicked: panel.applySuggestion(sugRow.modelData)
                 }
 
@@ -2091,7 +2472,10 @@ Panel {
               foreground: panel.foreground
               fontFamily: panel.fontFamily
               enabled: !panel.fetchingMessages
-              onClicked: panel.refreshMessages(false)
+              onClicked: {
+                panel.thumbFailed = ({});
+                panel.refreshMessages(false);
+              }
             }
           }
 
@@ -2180,6 +2564,7 @@ Panel {
               }
 
               Repeater {
+                id: msgRepeater
                 model: panel.messages
 
                 MessageRow {
@@ -2188,6 +2573,7 @@ Panel {
 
                   width: messagesColumn.width
                   msg: modelData
+                  isLastMessage: index === panel.messages.length - 1
                   showSender: panel.activeChat !== null
                     && panel.activeChat.isGroup
                     && !modelData.isFromMe
@@ -2197,6 +2583,73 @@ Panel {
                   showTimestamp: index === 0
                     || M.showTimeBreak(panel.messages[index - 1].dateMs, modelData.dateMs)
                 }
+              }
+            }
+          }
+
+          // Active inline-reply preview strip
+          BorderSurface {
+            visible: panel.replyingTo !== null
+            width: parent.width
+            implicitHeight: replyStripRow.implicitHeight + Style.space(10)
+            radius: Style.cornerRadius
+            color: Qt.rgba(panel.accent.r, panel.accent.g, panel.accent.b, 0.09)
+            borderSpec: Border.controlSpec("normal", panel.foreground, panel.accent)
+
+            RowLayout {
+              id: replyStripRow
+
+              anchors.left: parent.left
+              anchors.right: parent.right
+              anchors.verticalCenter: parent.verticalCenter
+              anchors.leftMargin: Style.space(8)
+              anchors.rightMargin: Style.space(6)
+              spacing: Style.space(8)
+
+              Rectangle {
+                Layout.preferredWidth: Style.space(2)
+                Layout.fillHeight: true
+                Layout.minimumHeight: Style.space(24)
+                radius: 1
+                color: panel.accent
+              }
+
+              ColumnLayout {
+                Layout.fillWidth: true
+                spacing: 0
+
+                Text {
+                  Layout.fillWidth: true
+                  text: panel.replyingTo
+                    ? strings.t("reply.prefix").arg(String(panel.replyingTo.senderName || ""))
+                    : ""
+                  textFormat: Text.PlainText
+                  color: panel.accent
+                  font.family: panel.fontFamily
+                  font.pixelSize: Style.font.caption
+                  font.bold: true
+                  elide: Text.ElideRight
+                }
+
+                Text {
+                  Layout.fillWidth: true
+                  text: panel.replyingTo ? String(panel.replyingTo.text || "") : ""
+                  textFormat: Text.PlainText
+                  color: panel.dim
+                  font.family: panel.fontFamily
+                  font.pixelSize: Style.font.caption
+                  elide: Text.ElideRight
+                  maximumLineCount: 1
+                }
+              }
+
+              PanelActionButton {
+                iconText: panel.closeGlyph
+                tooltipText: M.neutralize(strings.t("action.cancelReply"))
+                foreground: panel.foreground
+                fontFamily: panel.fontFamily
+                enabled: !panel.sending
+                onClicked: panel.replyingTo = null
               }
             }
           }
@@ -2312,6 +2765,8 @@ Panel {
               Keys.onEscapePressed: function (event) {
                 if (panel.reactingMessageGuid !== "") {
                   panel.reactingMessageGuid = "";
+                } else if (panel.replyingTo !== null) {
+                  panel.replyingTo = null;
                 } else if (composerField.text !== "") {
                   composerField.text = "";
                 } else {
@@ -2320,6 +2775,16 @@ Panel {
                 event.accepted = true;
               }
               Keys.onPressed: function (event) {
+                if (event.key === Qt.Key_PageUp) {
+                  panel.scrollThreadBy(-Math.round(threadFlick.height * 0.75));
+                  event.accepted = true;
+                  return;
+                }
+                if (event.key === Qt.Key_PageDown) {
+                  panel.scrollThreadBy(Math.round(threadFlick.height * 0.75));
+                  event.accepted = true;
+                  return;
+                }
                 var ctrl = (event.modifiers & Qt.ControlModifier) !== 0;
                 var shift = (event.modifiers & Qt.ShiftModifier) !== 0;
                 if (ctrl && event.key === Qt.Key_V) {
@@ -2358,6 +2823,7 @@ Panel {
     id: chatRow
 
     property var chat: ({})
+    property int rowIndex: 0
     readonly property bool isUnread: chatRow.chat.unread === true
     readonly property string previewLine: {
       var raw = String(chatRow.chat.lastText || "");
@@ -2366,7 +2832,7 @@ Panel {
       return chatRow.chat.lastFromMe ? strings.t("preview.you").arg(raw) : raw;
     }
 
-    hasCursor: panel.cursorActive && panel.cursor === chatRow.chat.index
+    hasCursor: panel.cursorActive && panel.cursor === chatRow.rowIndex
     foreground: panel.foreground
     implicitHeight: chatRowLayout.implicitHeight + Style.space(12)
 
@@ -2376,7 +2842,7 @@ Panel {
       cursorShape: Qt.PointingHandCursor
       onEntered: {
         panel.cursorActive = true;
-        panel.cursor = chatRow.chat.index;
+        panel.cursor = chatRow.rowIndex;
       }
       onClicked: panel.openChat(chatRow.chat)
     }
@@ -2464,12 +2930,25 @@ Panel {
     property var msg: ({})
     property bool showSender: false
     property bool showTimestamp: false
+    property bool isLastMessage: false
     readonly property bool outgoing: msgRow.msg.isFromMe === true
     readonly property bool isPending: msgRow.msg.pending === true
     readonly property bool canReact: !msgRow.isPending && String(msgRow.msg.guid || "") !== ""
     readonly property bool pickerOpen: msgRow.canReact && panel.reactingMessageGuid === msgRow.msg.guid
+    readonly property bool isHighlighted: panel.highlightedMessageGuid !== "" && panel.highlightedMessageGuid === msgRow.msg.guid
     readonly property string myReaction: M.userReactionType(msgRow.msg.reactions)
     readonly property bool hasReactions: Array.isArray(msgRow.msg.reactions) && msgRow.msg.reactions.length > 0
+    readonly property bool hasReplyTo: msgRow.msg.replyTo !== null && msgRow.msg.replyTo !== undefined && String(msgRow.msg.replyTo.guid || "") !== ""
+    readonly property string receiptStatus: msgRow.isLastMessage && msgRow.outgoing && !msgRow.isPending
+      ? M.receiptText(
+        msgRow.msg,
+        panel.nowMs,
+        panel.dateLocale,
+        strings.t("receipt.read"),
+        strings.t("receipt.readAt"),
+        strings.t("receipt.delivered")
+      )
+      : ""
     readonly property var msgLinks: M.extractLinks(msgRow.msg.text)
     readonly property bool linkOnly: M.isSingleLinkMessage(msgRow.msg.text, msgRow.msgLinks)
     readonly property real maxBubbleWidth: Math.round(msgRow.width * 0.78)
@@ -2597,21 +3076,38 @@ Panel {
         id: rowHover
       }
 
-      PanelActionButton {
-        id: reactTrigger
+      Row {
+        id: msgActions
 
         visible: msgRow.canReact && (rowHover.hovered || msgRow.pickerOpen)
         anchors.verticalCenter: bubble.verticalCenter
         anchors.right: msgRow.outgoing ? bubble.left : undefined
-        anchors.rightMargin: msgRow.outgoing ? Style.space(6) : 0
+        anchors.rightMargin: msgRow.outgoing ? Style.space(4) : 0
         anchors.left: msgRow.outgoing ? undefined : bubble.right
-        anchors.leftMargin: msgRow.outgoing ? 0 : Style.space(6)
-        iconText: panel.reactGlyph
-        tooltipText: M.neutralize(strings.t("action.react"))
-        foreground: msgRow.pickerOpen ? panel.accent : panel.dim
-        hoverColor: panel.accent
-        fontFamily: panel.fontFamily
-        onClicked: panel.toggleReactionPicker(msgRow.msg.guid)
+        anchors.leftMargin: msgRow.outgoing ? 0 : Style.space(4)
+        spacing: Style.space(2)
+
+        PanelActionButton {
+          id: replyTrigger
+
+          iconText: panel.replyGlyph
+          tooltipText: M.neutralize(strings.t("action.reply"))
+          foreground: panel.replyingTo && panel.replyingTo.guid === msgRow.msg.guid ? panel.accent : panel.dim
+          hoverColor: panel.accent
+          fontFamily: panel.fontFamily
+          onClicked: panel.startReply(msgRow.msg)
+        }
+
+        PanelActionButton {
+          id: reactTrigger
+
+          iconText: panel.reactGlyph
+          tooltipText: M.neutralize(strings.t("action.react"))
+          foreground: msgRow.pickerOpen ? panel.accent : panel.dim
+          hoverColor: panel.accent
+          fontFamily: panel.fontFamily
+          onClicked: panel.toggleReactionPicker(msgRow.msg.guid)
+        }
       }
 
       Rectangle {
@@ -2627,9 +3123,14 @@ Panel {
         radius: Math.max(Style.space(8), Style.cornerRadius)
         clip: true
         opacity: msgRow.isPending ? 0.72 : 1.0
+        border.width: msgRow.isHighlighted ? Math.max(1, Style.normalBorderWidth) : 0
+        border.color: msgRow.isHighlighted ? panel.accent : "transparent"
         color: msgRow.outgoing
-          ? Qt.rgba(panel.accent.r, panel.accent.g, panel.accent.b, 0.22)
-          : Qt.rgba(panel.foreground.r, panel.foreground.g, panel.foreground.b, 0.09)
+          ? Qt.rgba(panel.accent.r, panel.accent.g, panel.accent.b, msgRow.isHighlighted ? 0.34 : 0.22)
+          : Qt.rgba(panel.foreground.r, panel.foreground.g, panel.foreground.b, msgRow.isHighlighted ? 0.18 : 0.09)
+        Behavior on color {
+          ColorAnimation { duration: Style.duration(180); easing.type: Easing.OutCubic }
+        }
 
         TapHandler {
           acceptedButtons: Qt.RightButton
@@ -2645,6 +3146,78 @@ Panel {
           x: Style.space(9)
           y: Style.space(6)
           spacing: Style.space(6)
+
+          // Quoted inline-reply header
+          Rectangle {
+            id: quoteBlock
+
+            visible: msgRow.hasReplyTo
+            Layout.maximumWidth: bubble.innerMaxW
+            Layout.preferredWidth: Math.min(bubble.innerMaxW, Math.max(Style.space(72), quoteRow.implicitWidth + Style.space(14)))
+            Layout.preferredHeight: quoteRow.implicitHeight + Style.space(8)
+            radius: Math.max(Style.space(4), Style.cornerRadius - 3)
+            color: Qt.rgba(panel.foreground.r, panel.foreground.g, panel.foreground.b, 0.07)
+
+            RowLayout {
+              id: quoteRow
+
+              anchors.left: parent.left
+              anchors.right: parent.right
+              anchors.verticalCenter: parent.verticalCenter
+              anchors.leftMargin: Style.space(6)
+              anchors.rightMargin: Style.space(6)
+              spacing: Style.space(6)
+
+              Rectangle {
+                Layout.preferredWidth: Style.space(2)
+                Layout.fillHeight: true
+                Layout.minimumHeight: Style.space(22)
+                radius: 1
+                color: panel.accent
+              }
+
+              ColumnLayout {
+                Layout.fillWidth: true
+                spacing: 0
+
+                Text {
+                  Layout.fillWidth: true
+                  Layout.maximumWidth: Math.max(Style.space(48), bubble.innerMaxW - Style.space(24))
+                  text: msgRow.hasReplyTo
+                    ? (msgRow.msg.replyTo.isFromMe ? strings.t("reply.you") : String(msgRow.msg.replyTo.senderName || ""))
+                    : ""
+                  textFormat: Text.PlainText
+                  color: panel.accent
+                  font.family: panel.fontFamily
+                  font.pixelSize: Style.font.caption
+                  font.bold: true
+                  elide: Text.ElideRight
+                  maximumLineCount: 1
+                }
+
+                Text {
+                  Layout.fillWidth: true
+                  Layout.maximumWidth: Math.max(Style.space(48), bubble.innerMaxW - Style.space(24))
+                  text: msgRow.hasReplyTo ? String(msgRow.msg.replyTo.text || "") : ""
+                  textFormat: Text.PlainText
+                  color: panel.dim
+                  font.family: panel.fontFamily
+                  font.pixelSize: Style.font.caption
+                  elide: Text.ElideRight
+                  maximumLineCount: 1
+                }
+              }
+            }
+
+            MouseArea {
+              anchors.fill: parent
+              cursorShape: Qt.PointingHandCursor
+              onClicked: {
+                if (msgRow.hasReplyTo)
+                  panel.jumpToMessage(msgRow.msg.replyTo.guid);
+              }
+            }
+          }
 
           // Inline attachments
           Repeater {
@@ -2891,9 +3464,9 @@ Panel {
     }
 
     Text {
-      visible: msgRow.isPending
+      visible: msgRow.isPending || msgRow.receiptStatus !== ""
       width: parent.width
-      text: strings.t("message.sending")
+      text: msgRow.isPending ? strings.t("message.sending") : msgRow.receiptStatus
       textFormat: Text.PlainText
       color: panel.dim
       font.family: panel.fontFamily

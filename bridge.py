@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import fcntl
 import hashlib
 import json
 import mimetypes
@@ -24,8 +25,9 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, Iterator
 
 PLUGIN_ID = "8thlyr.imessage"
 DEFAULT_BB_URL = "http://127.0.0.1:1234"
@@ -219,6 +221,16 @@ def parse_tapback_type(raw_type: Any, raw_emoji: Any = None) -> tuple[str, bool,
     return None
 
 
+class BridgeError(Exception):
+    """Structured error raised inside bridge helpers and emitted once by main()."""
+
+    def __init__(self, code_key: str, detail: str = "", exit_code: int = 1) -> None:
+        super().__init__(detail or code_key)
+        self.code_key = code_key
+        self.detail = detail
+        self.exit_code = exit_code
+
+
 def emit(payload: dict[str, Any], code: int = 0) -> None:
     sys.stdout.write(json.dumps(payload, ensure_ascii=False))
     sys.stdout.write("\n")
@@ -226,7 +238,7 @@ def emit(payload: dict[str, Any], code: int = 0) -> None:
 
 
 def fail(code_key: str, detail: str = "", exit_code: int = 1) -> None:
-    emit({"ok": False, "error": code_key, "detail": detail[:300]}, code=exit_code)
+    raise BridgeError(code_key, detail, exit_code)
 
 
 def load_config() -> tuple[str, str]:
@@ -389,10 +401,37 @@ def load_json_file(path: Path) -> dict[str, Any]:
 
 def save_json_atomic(path: Path, data: dict[str, Any], mode: int = 0o600) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + f".tmp.{os.getpid()}")
+    tmp = path.with_suffix(path.suffix + f".tmp.{os.getpid()}.{uuid.uuid4().hex[:6]}")
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     os.chmod(tmp, mode)
     tmp.replace(path)
+
+
+@contextmanager
+def file_lock(path: Path) -> Iterator[None]:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = path.with_suffix(path.suffix + ".lock")
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def update_json_locked(
+    path: Path,
+    mutator: Callable[[dict[str, Any]], bool],
+    mode: int = 0o600,
+) -> dict[str, Any]:
+    with file_lock(path):
+        data = load_json_file(path)
+        if mutator(data):
+            save_json_atomic(path, data, mode=mode)
+        return data
 
 
 def load_contacts_map(base_url: str, password: str, allow_network: bool = True) -> dict[str, str]:
@@ -428,10 +467,8 @@ def load_contacts_map(base_url: str, password: str, allow_network: bool = True) 
                     if key:
                         bb_map[key] = name
             save_json_atomic(CONTACTS_CACHE_FILE, {"fetchedAt": time.time(), "map": bb_map})
-        except SystemExit:
+        except (BridgeError, Exception):
             # Never fail a chat fetch just because contacts lookup failed
-            bb_map = cached.get("map") if isinstance(cached.get("map"), dict) else {}
-        except Exception:
             bb_map = cached.get("map") if isinstance(cached.get("map"), dict) else {}
 
     for k, v in (bb_map or {}).items():
@@ -584,9 +621,7 @@ def ensure_thumb(base_url: str, password: str, guid: str, mime_hint: str = "") -
         os.chmod(tmp, 0o600)
         tmp.replace(dest)
         return str(dest)
-    except SystemExit:
-        return ""
-    except Exception:
+    except (BridgeError, Exception):
         return ""
 
 
@@ -650,8 +685,9 @@ def fetch_latest_incoming_detail(
     password: str,
     chat_guid: str,
     contacts: dict[str, str],
+    since_ms: int = 0,
 ) -> dict[str, Any] | None:
-    """Fetch the newest message of a chat to verify it is not a tapback and resolve sender/thumb."""
+    """Fetch recent messages to find the newest real incoming message (skipping tapbacks)."""
     try:
         res = bb_json(
             base_url,
@@ -660,18 +696,26 @@ def fetch_latest_incoming_detail(
             "/api/v1/message/query",
             json_body={
                 "chatGuid": chat_guid,
-                "limit": 1,
+                "limit": 5,
                 "offset": 0,
                 "sort": "DESC",
                 "with": ["attachment", "handle"],
             },
-            timeout=8,
+            timeout=6,
         )
-        rows = res.get("data") or []
-        if not rows or not isinstance(rows[0], dict):
-            return None
-        row = rows[0]
-        if row.get("isFromMe") or row.get("isSystemMessage") or row.get("associatedMessageType"):
+        rows = [r for r in (res.get("data") or []) if isinstance(r, dict)]
+        row: dict[str, Any] | None = None
+        for candidate in rows:
+            if candidate.get("isSystemMessage") or candidate.get("associatedMessageType"):
+                continue
+            cand_date = int(candidate.get("dateCreated") or 0)
+            if since_ms > 0 and cand_date <= since_ms:
+                break
+            if candidate.get("isFromMe"):
+                return None
+            row = candidate
+            break
+        if row is None:
             return None
         handle_obj = row.get("handle") if isinstance(row.get("handle"), dict) else {}
         sender_addr = str(handle_obj.get("address") or "").strip()
@@ -699,9 +743,7 @@ def fetch_latest_incoming_detail(
             "text": text,
             "thumbPath": thumb_path,
         }
-    except SystemExit:
-        return None
-    except Exception:
+    except (BridgeError, Exception):
         return None
 
 
@@ -732,8 +774,28 @@ def cmd_chats(args: argparse.Namespace) -> None:
     chats_out: list[dict[str, Any]] = []
     unread_chats = 0
     notify_candidates: list[dict[str, Any]] = []
-    notified_dirty = False
-    is_first_notify_run = not notified
+    notified_updates: dict[str, int] = {}
+    notified_chat_ts = [
+        int(v)
+        for k, v in notified.items()
+        if not k.startswith("_") and isinstance(v, (int, float)) and int(v) > 0
+    ]
+    is_first_notify_run = not notified_chat_ts and not int(notified.get("_baselineMs") or 0)
+    notify_baseline_ms = int(notified.get("_baselineMs") or 0)
+    if not is_first_notify_run and notify_baseline_ms <= 0 and notified_chat_ts:
+        notify_baseline_ms = max(notified_chat_ts)
+
+    seen_chat_ts = [
+        int(v)
+        for k, v in seen.items()
+        if not k.startswith("_") and isinstance(v, (int, float)) and int(v) > 0
+    ]
+    is_first_seen_run = not seen_chat_ts and not int(seen.get("_baselineMs") or 0)
+    baseline_ms = int(seen.get("_baselineMs") or 0)
+    seen_dirty = False
+    if not is_first_seen_run and baseline_ms <= 0 and seen_chat_ts:
+        baseline_ms = max(seen_chat_ts)
+        seen_dirty = True
 
     for row in res.get("data") or []:
         if not isinstance(row, dict):
@@ -778,6 +840,8 @@ def cmd_chats(args: argparse.Namespace) -> None:
         last_date = int(last.get("dateCreated") or 0)
         last_from_me = bool(last.get("isFromMe"))
         last_assoc = last.get("associatedMessageType")
+        parsed_last_assoc = parse_tapback_type(last_assoc) if last_assoc else None
+        is_removed_tapback = bool(parsed_last_assoc and parsed_last_assoc[1])
         last_text = clean_text(last.get("text"))
         last_atts = [
             a for a in (last.get("attachments") or [])
@@ -787,21 +851,31 @@ def cmd_chats(args: argparse.Namespace) -> None:
             last_text = format_attachment_summary(last_atts)
 
         seen_ts = int(seen.get(guid) or 0)
-        # First run initializes baseline so old history doesn't light up as unread
-        unread = (not last_from_me) and last_date > 0 and seen_ts > 0 and last_date > seen_ts
+        effective_seen = seen_ts if seen_ts > 0 else baseline_ms
+        # First run initializes baseline so old history doesn't light up as unread;
+        # afterwards, brand-new chats arriving after baseline_ms still mark unread.
+        unread = (
+            (not is_first_seen_run)
+            and (not last_from_me)
+            and (not is_removed_tapback)
+            and last_date > 0
+            and effective_seen > 0
+            and last_date > effective_seen
+        )
         if unread:
             unread_chats += 1
 
         # Track desktop notification watermarks per chat
         prev_notified = int(notified.get(guid) or 0)
+        effective_notified = prev_notified if prev_notified > 0 else notify_baseline_ms
         if last_date > prev_notified:
-            notified[guid] = last_date
-            notified_dirty = True
+            notified_updates[guid] = last_date
             if (
                 not is_first_notify_run
                 and allow_notify
                 and (not last_from_me)
-                and (not last_assoc)
+                and (not is_removed_tapback)
+                and last_date > effective_notified
                 and guid != active_chat
             ):
                 notify_candidates.append({
@@ -810,6 +884,7 @@ def cmd_chats(args: argparse.Namespace) -> None:
                     "isGroup": is_group,
                     "lastText": last_text,
                     "lastDateMs": last_date,
+                    "sinceMs": effective_notified,
                 })
 
         chats_out.append({
@@ -828,26 +903,69 @@ def cmd_chats(args: argparse.Namespace) -> None:
             break
 
     # Seed seen baseline for unseen chats on very first run so existing history isn't all unread
-    if not seen and chats_out:
-        baseline = {c["guid"]: c["lastDateMs"] for c in chats_out if c["lastDateMs"] > 0}
-        if baseline:
+    if is_first_seen_run and chats_out:
+        dates = [c["lastDateMs"] for c in chats_out if c["lastDateMs"] > 0]
+        if dates:
+            seed_map = {c["guid"]: c["lastDateMs"] for c in chats_out if c["lastDateMs"] > 0}
+            seed_baseline = max(dates)
             try:
-                save_json_atomic(SEEN_FILE, baseline)
+                def _seed_seen(cur: dict[str, Any]) -> bool:
+                    changed = False
+                    if not int(cur.get("_baselineMs") or 0):
+                        cur["_baselineMs"] = seed_baseline
+                        changed = True
+                    for k, v in seed_map.items():
+                        if v > int(cur.get(k) or 0):
+                            cur[k] = v
+                            changed = True
+                    return changed
+
+                update_json_locked(SEEN_FILE, _seed_seen)
             except Exception:
                 pass
+    elif seen_dirty and baseline_ms > 0:
+        try:
+            def _save_baseline(cur: dict[str, Any]) -> bool:
+                if not int(cur.get("_baselineMs") or 0):
+                    cur["_baselineMs"] = baseline_ms
+                    return True
+                return False
+
+            update_json_locked(SEEN_FILE, _save_baseline)
+        except Exception:
+            pass
 
     # Save updated notification watermarks before firing notifications so a crash never double-notifies
-    if notified_dirty:
+    if notified_updates or (is_first_notify_run and chats_out):
+        notify_dates = [c["lastDateMs"] for c in chats_out if c["lastDateMs"] > 0]
+        notify_seed_base = max(notify_dates) if notify_dates else notify_baseline_ms
         try:
-            save_json_atomic(NOTIFIED_FILE, notified)
+            def _merge_notified(cur: dict[str, Any]) -> bool:
+                changed = False
+                if notify_seed_base > 0 and not int(cur.get("_baselineMs") or 0):
+                    cur["_baselineMs"] = notify_seed_base
+                    changed = True
+                for k, v in notified_updates.items():
+                    if v > int(cur.get(k) or 0):
+                        cur[k] = v
+                        changed = True
+                return changed
+
+            update_json_locked(NOTIFIED_FILE, _merge_notified)
         except Exception:
             pass
 
     notified_sent = 0
     for cand in notify_candidates[:3]:
-        detail = fetch_latest_incoming_detail(base_url, password, cand["guid"], contacts)
+        detail = fetch_latest_incoming_detail(
+            base_url,
+            password,
+            cand["guid"],
+            contacts,
+            since_ms=int(cand.get("sinceMs") or 0),
+        )
         if detail is None:
-            # Was a tapback, system message, or own message
+            # Was a tapback on an older message, system message, or own message
             continue
         headline = cand["title"]
         if cand["isGroup"] and detail.get("senderName"):
@@ -945,8 +1063,67 @@ def cmd_messages(args: argparse.Namespace) -> None:
                 "fromMe": is_from_me,
             }
 
+    # Index all fetched normal rows so inline replies resolve without extra HTTP calls
+    rows_by_guid: dict[str, dict[str, Any]] = {}
+    for row in normal_rows:
+        rguid = str(row.get("guid") or "").strip()
+        if rguid:
+            rows_by_guid[rguid] = row
+
     # Keep latest `limit` messages, ordered oldest -> newest
     normal_rows = list(reversed(normal_rows[:limit]))
+
+    # Bounded fallback fetch for inline replies pointing to messages outside the fetched window
+    fetched_parents = 0
+    for row in normal_rows:
+        if fetched_parents >= 4:
+            break
+        raw_orig = str(row.get("threadOriginatorGuid") or "").strip()
+        orig_guid = re.sub(r"^(?:p:\d+/|bp:)", "", raw_orig).strip()
+        if not orig_guid or orig_guid in rows_by_guid:
+            continue
+        fetched_parents += 1
+        try:
+            enc_guid = urllib.parse.quote(orig_guid, safe="")
+            parent_res = bb_json(
+                base_url,
+                password,
+                "GET",
+                f"/api/v1/message/{enc_guid}",
+                query={"with": "attachment,handle"},
+                timeout=5,
+            )
+            parent_data = parent_res.get("data")
+            if isinstance(parent_data, dict):
+                rows_by_guid[orig_guid] = parent_data
+        except (BridgeError, Exception):
+            pass
+
+    def _build_reply_preview(orig_guid: str) -> dict[str, Any] | None:
+        if not orig_guid:
+            return None
+        parent = rows_by_guid.get(orig_guid)
+        if not isinstance(parent, dict):
+            return None
+        p_from_me = bool(parent.get("isFromMe"))
+        p_handle = parent.get("handle") if isinstance(parent.get("handle"), dict) else {}
+        p_addr = str(p_handle.get("address") or "").strip()
+        p_sender = "You" if p_from_me else (resolve_name(p_addr, contacts) if p_addr else "Someone")
+        p_text = clean_text(parent.get("text"))
+        p_atts = [
+            a for a in (parent.get("attachments") or [])
+            if isinstance(a, dict) and not is_plugin_payload(a)
+        ]
+        if not p_text and p_atts:
+            p_text = format_attachment_summary(p_atts)
+        if not p_text:
+            p_text = "Message"
+        return {
+            "guid": orig_guid,
+            "senderName": p_sender[:80],
+            "text": p_text[:160],
+            "isFromMe": p_from_me,
+        }
 
     # Instant return: only attach already-cached thumbnails here; QML fetches
     # uncached thumbnails asynchronously in parallel via `fetch-thumbs`.
@@ -957,9 +1134,15 @@ def cmd_messages(args: argparse.Namespace) -> None:
         text = clean_text(row.get("text"))
         is_from_me = bool(row.get("isFromMe"))
         date_ms = int(row.get("dateCreated") or 0)
+        date_delivered_ms = int(row.get("dateDelivered") or 0)
+        date_read_ms = int(row.get("dateRead") or 0)
         handle_obj = row.get("handle") if isinstance(row.get("handle"), dict) else {}
         sender_addr = str(handle_obj.get("address") or "").strip()
         sender_name = "" if is_from_me else resolve_name(sender_addr, contacts)
+
+        raw_orig = str(row.get("threadOriginatorGuid") or "").strip()
+        orig_guid = re.sub(r"^(?:p:\d+/|bp:)", "", raw_orig).strip()
+        reply_to = _build_reply_preview(orig_guid) if orig_guid else None
 
         atts_out: list[dict[str, Any]] = []
         raw_atts = [
@@ -1017,32 +1200,37 @@ def cmd_messages(args: argparse.Namespace) -> None:
                 item_out["emoji"] = remoji
             react_list.append(item_out)
 
-        messages_out.append({
+        msg_out: dict[str, Any] = {
             "guid": guid,
             "text": text[:2000],
             "isFromMe": is_from_me,
             "dateMs": date_ms,
+            "dateDeliveredMs": date_delivered_ms,
+            "dateReadMs": date_read_ms,
             "senderName": sender_name[:80],
             "attachments": atts_out,
             "reactions": react_list,
-        })
+        }
+        if reply_to:
+            msg_out["replyTo"] = reply_to
+        messages_out.append(msg_out)
 
     # Record chat as locally seen (and notified, so reading suppresses alerts)
     if max_date > 0:
-        seen = load_json_file(SEEN_FILE)
-        if max_date > int(seen.get(chat_guid) or 0):
-            seen[chat_guid] = max_date
-            try:
-                save_json_atomic(SEEN_FILE, seen)
-            except Exception:
-                pass
-        notified = load_json_file(NOTIFIED_FILE)
-        if max_date > int(notified.get(chat_guid) or 0):
-            notified[chat_guid] = max_date
-            try:
-                save_json_atomic(NOTIFIED_FILE, notified)
-            except Exception:
-                pass
+        def _advance_watermark(cur: dict[str, Any]) -> bool:
+            if max_date > int(cur.get(chat_guid) or 0):
+                cur[chat_guid] = max_date
+                return True
+            return False
+
+        try:
+            update_json_locked(SEEN_FILE, _advance_watermark)
+        except Exception:
+            pass
+        try:
+            update_json_locked(NOTIFIED_FILE, _advance_watermark)
+        except Exception:
+            pass
 
     emit({
         "ok": True,
@@ -1107,24 +1295,42 @@ def build_multipart(
     return b"".join(parts), f"multipart/form-data; boundary={boundary}"
 
 
-def send_text_request(base_url: str, password: str, chat_guid: str, text: str) -> dict[str, Any]:
+def send_text_request(
+    base_url: str,
+    password: str,
+    chat_guid: str,
+    text: str,
+    *,
+    reply_to: str = "",
+    part_index: int = 0,
+) -> dict[str, Any]:
+    body: dict[str, Any] = {
+        "chatGuid": chat_guid,
+        "tempGuid": f"omarchy-{uuid.uuid4()}",
+        "message": text,
+        "method": "private-api",
+    }
+    if reply_to:
+        body["selectedMessageGuid"] = reply_to
+        body["partIndex"] = max(0, int(part_index))
     return bb_json(
         base_url,
         password,
         "POST",
         "/api/v1/message/text",
-        json_body={
-            "chatGuid": chat_guid,
-            "tempGuid": f"omarchy-{uuid.uuid4()}",
-            "message": text,
-            "method": "private-api",
-        },
+        json_body=body,
         timeout=30,
     )
 
 
 def send_attachment_request(
-    base_url: str, password: str, chat_guid: str, file_path: Path
+    base_url: str,
+    password: str,
+    chat_guid: str,
+    file_path: Path,
+    *,
+    reply_to: str = "",
+    part_index: int = 0,
 ) -> dict[str, Any]:
     if not file_path.is_file():
         fail("file", "Selected file does not exist")
@@ -1138,13 +1344,18 @@ def send_attachment_request(
     name = sanitize_filename(file_path.name, fallback="attachment")
     mime_type = guess_mime_type(name)
 
+    fields = [
+        ("chatGuid", chat_guid),
+        ("tempGuid", f"omarchy-att-{uuid.uuid4()}"),
+        ("name", name),
+        ("method", "private-api"),
+    ]
+    if reply_to:
+        fields.append(("selectedMessageGuid", reply_to))
+        fields.append(("partIndex", str(max(0, int(part_index)))))
+
     body, ctype = build_multipart(
-        fields=[
-            ("chatGuid", chat_guid),
-            ("tempGuid", f"omarchy-att-{uuid.uuid4()}"),
-            ("name", name),
-            ("method", "private-api"),
-        ],
+        fields=fields,
         file_field="attachment",
         filename=name,
         mime_type=mime_type,
@@ -1166,6 +1377,8 @@ def cmd_send(args: argparse.Namespace) -> None:
     chat_guid = args.chat_guid.strip()
     text = (args.text or "").strip()
     file_arg = (args.file or "").strip()
+    reply_to = (args.reply_to or "").strip()
+    reply_part = max(0, int(args.reply_part or 0))
 
     if not chat_guid:
         fail("args", "Missing chat_guid")
@@ -1175,14 +1388,29 @@ def cmd_send(args: argparse.Namespace) -> None:
     sent_guids: list[str] = []
     sent_date_ms = 0
     if file_arg:
-        res_att = send_attachment_request(base_url, password, chat_guid, Path(file_arg).expanduser())
+        att_reply = reply_to if not text else ""
+        res_att = send_attachment_request(
+            base_url,
+            password,
+            chat_guid,
+            Path(file_arg).expanduser(),
+            reply_to=att_reply,
+            part_index=reply_part,
+        )
         att_data = res_att.get("data") if isinstance(res_att.get("data"), dict) else {}
         if att_data.get("guid"):
             sent_guids.append(str(att_data["guid"]))
         sent_date_ms = max(sent_date_ms, int(att_data.get("dateCreated") or 0))
 
     if text:
-        res_txt = send_text_request(base_url, password, chat_guid, text)
+        res_txt = send_text_request(
+            base_url,
+            password,
+            chat_guid,
+            text,
+            reply_to=reply_to,
+            part_index=reply_part,
+        )
         txt_data = res_txt.get("data") if isinstance(res_txt.get("data"), dict) else {}
         if txt_data.get("guid"):
             sent_guids.append(str(txt_data["guid"]))
@@ -1277,7 +1505,7 @@ def find_existing_direct_chat(base_url: str, password: str, target_handle: str) 
             json_body={"limit": 50, "offset": 0, "with": ["participants"], "sort": "lastmessage"},
             timeout=10,
         )
-    except SystemExit:
+    except BridgeError:
         return None
     for row in res.get("data") or []:
         if not isinstance(row, dict):
@@ -1446,7 +1674,7 @@ def cmd_check(args: argparse.Namespace) -> None:
         checks["privateApi"] = bool(data.get("private_api"))
         checks["helperConnected"] = bool(data.get("helper_connected"))
         checks["imessageAccount"] = str(data.get("detected_imessage") or "")
-    except SystemExit:
+    except BridgeError:
         checks["serverOk"] = False
 
     ok = checks["serverOk"] and checks["privateApi"] and checks["helperConnected"]
@@ -1926,6 +2154,8 @@ def main(argv: list[str] | None = None) -> None:
     p_send.add_argument("chat_guid")
     p_send.add_argument("--text", default="")
     p_send.add_argument("--file", default="")
+    p_send.add_argument("--reply-to", default="")
+    p_send.add_argument("--reply-part", type=int, default=0)
     p_send.set_defaults(func=cmd_send)
 
     p_react = sub.add_parser("react")
@@ -1980,7 +2210,10 @@ def main(argv: list[str] | None = None) -> None:
     p_mute.set_defaults(func=cmd_set_muted)
 
     args = parser.parse_args(argv)
-    args.func(args)
+    try:
+        args.func(args)
+    except BridgeError as err:
+        emit({"ok": False, "error": err.code_key, "detail": err.detail[:300]}, code=err.exit_code)
 
 
 if __name__ == "__main__":

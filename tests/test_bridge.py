@@ -69,6 +69,8 @@ class MockBlueBubbles:
                 },
             },
         ]
+        self.fail_contacts: bool = False
+        self.messages_by_guid: dict[str, dict] = {}
         self.messages_data: list[dict] = [
             {
                 "guid": "m-react",
@@ -135,7 +137,10 @@ class MockBlueBubbles:
                     return
                 mock.requests.append({"method": "GET", "path": parsed.path, "query": parsed.query})
                 if parsed.path == "/api/v1/contact":
-                    self._send_json({"status": 200, "data": []})
+                    if mock.fail_contacts:
+                        self._send_json({"status": 500, "message": "Contacts offline"}, status=500)
+                    else:
+                        self._send_json({"status": 200, "data": []})
                 elif parsed.path == "/api/v1/server/info":
                     self._send_json({
                         "status": 200,
@@ -148,6 +153,13 @@ class MockBlueBubbles:
                     })
                 elif parsed.path.endswith("/message"):
                     self._send_json({"status": 200, "data": mock.messages_data})
+                elif parsed.path.startswith("/api/v1/message/"):
+                    msg_guid = urllib.parse.unquote(parsed.path.split("/api/v1/message/", 1)[1])
+                    found = mock.messages_by_guid.get(msg_guid)
+                    if found:
+                        self._send_json({"status": 200, "data": found})
+                    else:
+                        self._send_json({"status": 404}, status=404)
                 elif "/api/v1/attachment/" in parsed.path and parsed.path.endswith("/download"):
                     self.send_response(200)
                     self.send_header("Content-Type", "image/png")
@@ -723,6 +735,299 @@ class BridgeTest(unittest.TestCase):
         self.assertFalse(out4["ok"])
         self.assertEqual(out4["error"], "args")
         self.assertEqual(len(self.mock.requests), 0)
+
+    def test_unread_marks_new_chats_after_baseline_and_ignores_removed_tapbacks(self) -> None:
+        # 1. Initial poll seeds seen.json + _baselineMs -> unread=0
+        rc0, out0, _ = self.run_bridge("chats", "--limit", "10")
+        self.assertEqual(rc0, 0)
+        self.assertEqual(out0["unreadCount"], 0)
+
+        # 2. Brand-new incoming chat arriving AFTER baseline MUST show unread=True
+        self.mock.chats_data.insert(
+            0,
+            {
+                "guid": "iMessage;-;+13125550199",
+                "displayName": "",
+                "chatIdentifier": "+13125550199",
+                "style": 45,
+                "isArchived": False,
+                "participants": [{"address": "+13125550199"}],
+                "lastMessage": {
+                    "guid": "m-brand-new",
+                    "text": "Hey, new number!",
+                    "isFromMe": False,
+                    "dateCreated": 1797300500000,
+                    "attachments": [],
+                },
+            },
+        )
+        # Older unseen chat sliding into view (before baseline) must NOT mark unread
+        self.mock.chats_data.append(
+            {
+                "guid": "iMessage;-;+13125550111",
+                "displayName": "",
+                "chatIdentifier": "+13125550111",
+                "style": 45,
+                "isArchived": False,
+                "participants": [{"address": "+13125550111"}],
+                "lastMessage": {
+                    "guid": "m-old-unseen",
+                    "text": "Long ago",
+                    "isFromMe": False,
+                    "dateCreated": 1797200000000,
+                    "attachments": [],
+                },
+            }
+        )
+        # Removed tapback as lastMessage must NOT flip an existing chat unread
+        self.mock.chats_data[1]["lastMessage"] = {
+            "guid": "m-rm-tap",
+            "text": "Removed a like",
+            "isFromMe": False,
+            "dateCreated": 1797300600000,
+            "associatedMessageType": "-like",
+            "attachments": [],
+        }
+
+        rc1, out1, _ = self.run_bridge("chats", "--limit", "10")
+        self.assertEqual(rc1, 0)
+        self.assertEqual(out1["unreadCount"], 1)
+        by_guid = {c["guid"]: c for c in out1["chats"]}
+        self.assertTrue(by_guid["iMessage;-;+13125550199"]["unread"])
+        self.assertFalse(by_guid["iMessage;-;+13125550111"]["unread"])
+        self.assertFalse(by_guid["iMessage;-;+16305550142"]["unread"])
+
+        # 3. Reading the brand-new chat clears its unread state on the next poll
+        self.mock.messages_data = [
+            {
+                "guid": "m-brand-new",
+                "text": "Hey, new number!",
+                "isFromMe": False,
+                "dateCreated": 1797300500000,
+                "associatedMessageType": None,
+                "associatedMessageGuid": None,
+                "handle": {"address": "+13125550199"},
+                "attachments": [],
+            }
+        ]
+        rc_m, _, _ = self.run_bridge("messages", "iMessage;-;+13125550199", "--limit", "20")
+        self.assertEqual(rc_m, 0)
+        rc2, out2, _ = self.run_bridge("chats", "--limit", "10")
+        self.assertEqual(rc2, 0)
+        self.assertEqual(out2["unreadCount"], 0)
+
+    def test_inline_replies_receipts_and_send_reply_to(self) -> None:
+        self.run_bridge("set-alias", "+16305550142", "Alex")
+        self.mock.messages_by_guid["m-older-outside"] = {
+            "guid": "m-older-outside",
+            "text": "Earlier photo",
+            "isFromMe": False,
+            "dateCreated": 1797290000000,
+            "handle": {"address": "+16305550142"},
+            "attachments": [],
+        }
+        self.mock.messages_data = [
+            {
+                "guid": "m-reply-outside",
+                "text": "Still love this one",
+                "isFromMe": True,
+                "dateCreated": 1797300200000,
+                "dateDelivered": 1797300201000,
+                "dateRead": 1797300210000,
+                "threadOriginatorGuid": "p:0/m-older-outside",
+                "associatedMessageType": None,
+                "handle": {"address": "+16305550142"},
+                "attachments": [],
+            },
+            {
+                "guid": "m-reply-in",
+                "text": "Yes, 7 works!",
+                "isFromMe": False,
+                "dateCreated": 1797300100000,
+                "dateDelivered": 0,
+                "dateRead": 0,
+                "threadOriginatorGuid": "m-base",
+                "associatedMessageType": None,
+                "handle": {"address": "+16305550142"},
+                "attachments": [],
+            },
+            {
+                "guid": "m-base",
+                "text": "Dinner at 7?",
+                "isFromMe": True,
+                "dateCreated": 1797300000000,
+                "dateDelivered": 1797300001000,
+                "dateRead": 0,
+                "associatedMessageType": None,
+                "handle": {"address": "+16305550142"},
+                "attachments": [],
+            },
+        ]
+
+        self.mock.requests.clear()
+        rc, out, _ = self.run_bridge("messages", "iMessage;-;+16305550142", "--limit", "20")
+        self.assertEqual(rc, 0)
+        msgs = out["messages"]
+        self.assertEqual(len(msgs), 3)
+        self.assertEqual(msgs[0]["dateDeliveredMs"], 1797300001000)
+        self.assertEqual(msgs[0]["dateReadMs"], 0)
+        self.assertNotIn("replyTo", msgs[0])
+        self.assertEqual(
+            msgs[1]["replyTo"],
+            {"guid": "m-base", "senderName": "You", "text": "Dinner at 7?", "isFromMe": True},
+        )
+        self.assertEqual(
+            msgs[2]["replyTo"],
+            {"guid": "m-older-outside", "senderName": "Alex", "text": "Earlier photo", "isFromMe": False},
+        )
+        self.assertEqual(msgs[2]["dateReadMs"], 1797300210000)
+        # Only 1 fallback GET was made (for the out-of-window parent, not the in-window one)
+        parent_gets = [r for r in self.mock.requests if r["method"] == "GET" and r["path"].startswith("/api/v1/message/")]
+        self.assertEqual(len(parent_gets), 1)
+
+        # Send text inline reply passes selectedMessageGuid + partIndex
+        self.mock.requests.clear()
+        rc2, out2, _ = self.run_bridge(
+            "send",
+            "iMessage;-;+16305550142",
+            "--text",
+            "Count me in",
+            "--reply-to",
+            "m-reply-in",
+        )
+        self.assertEqual(rc2, 0)
+        self.assertTrue(out2["ok"])
+        txt_req = [r for r in self.mock.requests if r["path"] == "/api/v1/message/text"][0]
+        payload = json.loads(txt_req["body"].decode("utf-8"))
+        self.assertEqual(payload["selectedMessageGuid"], "m-reply-in")
+        self.assertEqual(payload["partIndex"], 0)
+        self.assertEqual(payload["method"], "private-api")
+
+        # Attachment-only reply passes selectedMessageGuid in multipart form fields
+        img = Path(self.tmp.name) / "reply.png"
+        img.write_bytes(TINY_PNG)
+        self.mock.requests.clear()
+        rc3, out3, _ = self.run_bridge(
+            "send",
+            "iMessage;-;+16305550142",
+            "--file",
+            str(img),
+            "--reply-to",
+            "m-reply-in",
+        )
+        self.assertEqual(rc3, 0)
+        self.assertTrue(out3["ok"])
+        att_req = [r for r in self.mock.requests if r["path"] == "/api/v1/message/attachment"][0]
+        self.assertIn(b'name="selectedMessageGuid"\r\n\r\nm-reply-in', att_req["body"])
+        self.assertIn(b'name="partIndex"\r\n\r\n0', att_req["body"])
+
+    def test_bridge_error_never_leaks_double_json_and_tapback_does_not_mask_notification(self) -> None:
+        # 1. Internal best-effort failure (/api/v1/contact 500) must NOT leak error JSON before chats payload
+        self.mock.fail_contacts = True
+        rc, out, _ = self.run_bridge("chats", "--limit", "10")
+        self.assertEqual(rc, 0)
+        self.assertTrue(out["ok"])
+        self.assertEqual(len(out["chats"]), 2)
+        self.mock.fail_contacts = False
+
+        # 2. check --json with missing config emits exactly one valid JSON object
+        bad_env = dict(self.env)
+        bad_env["XDG_CONFIG_HOME"] = str(Path(self.tmp.name) / "empty-cfg")
+        proc = subprocess.run(
+            [sys.executable, str(BRIDGE), "check", "--json"],
+            env=bad_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        parsed = json.loads(proc.stdout)
+        self.assertFalse(parsed["ok"])
+        self.assertFalse(parsed["checks"]["serverOk"])
+
+        # 3. Incoming text immediately followed by a Tapback before poll still notifies the text
+        log_file = Path(self.tmp.name) / "notif-tap.jsonl"
+        fake_bin = Path(self.tmp.name) / "fake-notify-tap"
+        fake_bin.write_text(
+            f"#!/usr/bin/env python3\n"
+            f"import json, sys\n"
+            f"with open({str(log_file)!r}, 'a', encoding='utf-8') as f:\n"
+            f"    f.write(json.dumps(sys.argv[1:]) + '\\n')\n",
+            encoding="utf-8",
+        )
+        os.chmod(fake_bin, 0o755)
+        self.env["OMARCHY_IMESSAGE_NOTIFY_BIN"] = str(fake_bin)
+
+        # Seed notification baseline
+        rc0, out0, _ = self.run_bridge("chats", "--limit", "10", "--notify")
+        self.assertEqual(rc0, 0)
+        self.assertEqual(out0["notifiedCount"], 0)
+
+        # Chat's lastMessage is now a Tapback that arrived right after a new real incoming text
+        self.mock.chats_data[0]["lastMessage"] = {
+            "guid": "m-tap-after-txt",
+            "text": 'Liked "Coffee in 10?"',
+            "isFromMe": False,
+            "dateCreated": 1797300910000,
+            "associatedMessageType": "like",
+            "attachments": [],
+        }
+        self.mock.messages_data = [
+            {
+                "guid": "m-tap-after-txt",
+                "text": 'Liked "Coffee in 10?"',
+                "isFromMe": False,
+                "dateCreated": 1797300910000,
+                "associatedMessageType": "like",
+                "associatedMessageGuid": "p:0/m-real-txt",
+                "handle": {"address": "+16305550142"},
+                "attachments": [],
+            },
+            {
+                "guid": "m-real-txt",
+                "text": "Coffee in 10?",
+                "isFromMe": False,
+                "dateCreated": 1797300900000,
+                "associatedMessageType": None,
+                "associatedMessageGuid": None,
+                "handle": {"address": "+16305550142"},
+                "attachments": [],
+            },
+        ]
+        rc1, out1, _ = self.run_bridge("chats", "--limit", "10", "--notify")
+        self.assertEqual(rc1, 0)
+        self.assertEqual(out1["notifiedCount"], 1)
+        lines = [json.loads(l) for l in log_file.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(len(lines), 1)
+        body_idx = lines[0].index("--body-text") + 1
+        self.assertEqual(lines[0][body_idx], "Coffee in 10?")
+
+        # Pure Tapback on an ALREADY-notified message must NOT trigger another notification
+        self.mock.chats_data[0]["lastMessage"] = {
+            "guid": "m-tap-only",
+            "text": 'Loved "Coffee in 10?"',
+            "isFromMe": False,
+            "dateCreated": 1797300920000,
+            "associatedMessageType": "love",
+            "attachments": [],
+        }
+        self.mock.messages_data = [
+            {
+                "guid": "m-tap-only",
+                "text": 'Loved "Coffee in 10?"',
+                "isFromMe": False,
+                "dateCreated": 1797300920000,
+                "associatedMessageType": "love",
+                "associatedMessageGuid": "p:0/m-real-txt",
+                "handle": {"address": "+16305550142"},
+                "attachments": [],
+            },
+            self.mock.messages_data[1],
+        ]
+        rc2, out2, _ = self.run_bridge("chats", "--limit", "10", "--notify")
+        self.assertEqual(rc2, 0)
+        self.assertEqual(out2["notifiedCount"], 0)
+        self.assertEqual(len(log_file.read_text(encoding="utf-8").splitlines()), 1)
 
 
 if __name__ == "__main__":
