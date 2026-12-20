@@ -358,6 +358,76 @@ test("filterChats matches title, subtitle, phone digits, and preview text", () =
   assert.equal(M.filterChats(chats, "nonexistent").length, 0);
 });
 
+test("LRU cache helpers bound messageCache and thumbPaths and promote on access", () => {
+  const cache = M.createLruCache(3);
+  M.cacheSet(cache, "c1", [{ guid: "m1" }]);
+  M.cacheSet(cache, "c2", [{ guid: "m2" }]);
+  M.cacheSet(cache, "c3", [{ guid: "m3" }]);
+  // Touch c1 so c2 becomes the oldest (LRU)
+  assert.equal(M.cacheGet(cache, "c1")[0].guid, "m1");
+  M.cacheSet(cache, "c4", [{ guid: "m4" }]);
+  assert.equal(Object.keys(cache.entries).length, 3);
+  assert.equal(M.cacheGet(cache, "c2"), undefined);
+  assert.equal(M.cacheGet(cache, "c1")[0].guid, "m1");
+  assert.equal(M.cacheGet(cache, "c4")[0].guid, "m4");
+
+  // Default cap bounds 50 chats to MAX_CACHED_CHATS (16)
+  const big = M.createLruCache(M.MAX_CACHED_CHATS);
+  for (let i = 0; i < 50; i++)
+    M.cacheSet(big, `chat-${i}`, [{ guid: `m-${i}` }]);
+  assert.equal(Object.keys(big.entries).length, M.MAX_CACHED_CHATS);
+  assert.equal(M.cacheGet(big, "chat-0"), undefined);
+  assert.equal(M.cacheGet(big, "chat-49")[0].guid, "m-49");
+
+  // cachePutMap bounds thumbPaths and avoids churn on identical updates
+  const r1 = M.cachePutMap({}, [], { a: "/tmp/a.png", b: "/tmp/b.png", c: "/tmp/c.png" }, 3);
+  assert.equal(r1.changed, true);
+  assert.equal(Object.keys(r1.map).length, 3);
+  const rNoop = M.cachePutMap(r1.map, r1.order, { a: "/tmp/a.png" }, 3);
+  assert.equal(rNoop.changed, false);
+  assert.equal(rNoop.map, r1.map);
+  // Since 'a' was touched, inserting 'd' evicts 'b'
+  const r2 = M.cachePutMap(rNoop.map, rNoop.order, { d: "/tmp/d.png" }, 3);
+  assert.equal(r2.changed, true);
+  assert.equal(r2.map.b, undefined);
+  assert.equal(r2.map.a, "/tmp/a.png");
+  assert.equal(r2.map.d, "/tmp/d.png");
+});
+
+test("chatsEqual, messagesEqual, formatTimestampHeader, and zero-copy fast paths", () => {
+  const chatsA = [{
+    guid: "c1", title: "Mom", subtitle: "(312) 555-0142", handle: "+13125550142",
+    isGroup: false, participantCount: 1, lastText: "Hi", lastDateMs: 1000, lastFromMe: false, unread: false
+  }];
+  const chatsB = [{ ...chatsA[0] }];
+  assert.equal(M.chatsEqual(chatsA, chatsB), true);
+  chatsB[0].unread = true;
+  assert.equal(M.chatsEqual(chatsA, chatsB), false);
+
+  const msgsA = [{
+    guid: "m1", text: "Hello", isFromMe: true, dateMs: 1000, dateDeliveredMs: 1100, dateReadMs: 0,
+    senderName: "", attachments: [{ guid: "a1", name: "p.png", mimeType: "image/png", totalBytes: 10, isImage: true, kind: "image", thumbPath: "" }],
+    reactions: [{ type: "like", count: 1, fromMe: false, senders: ["Mom"], emoji: "" }],
+    replyTo: null, pending: false
+  }];
+  const msgsB = JSON.parse(JSON.stringify(msgsA));
+  assert.equal(M.messagesEqual(msgsA, msgsB), true);
+  msgsB[0].dateReadMs = 1200;
+  assert.equal(M.messagesEqual(msgsA, msgsB), false);
+  msgsB[0].dateReadMs = 0;
+  msgsB[0].reactions[0].count = 2;
+  assert.equal(M.messagesEqual(msgsA, msgsB), false);
+
+  // Zero-copy fast paths when no pending items target this chat
+  const mergedEmpty = M.mergePendingMessages(msgsA, [], "c1", 2000);
+  assert.equal(mergedEmpty.messages, msgsA);
+  const reactsOther = M.applyPendingReactions(msgsA, [{ localId: "r1", chatGuid: "other", messageGuid: "m1", reaction: "love", removed: false, sentAtMs: 1500 }], "c1", 2000, "You");
+  assert.equal(reactsOther.messages, msgsA);
+
+  const hdr = M.formatTimestampHeader(1797300000000, 1797300000000, null);
+  assert.ok(hdr.length > 0);
+});
+
 test("IMessage.qml safety audit: PlainText on every Text, neutralized tooltips, no shell commands", () => {
   const qml = fs.readFileSync(path.join(repoRoot, "IMessage.qml"), "utf8");
 

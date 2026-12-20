@@ -3,9 +3,19 @@
 var MAX_RESPONSE = 2 * 1024 * 1024;
 var MAX_CHATS = 25;
 var MAX_MESSAGES = 60;
+var MAX_CACHED_CHATS = 16;
+var MAX_CACHED_THUMBS = 240;
 var MAX_TEXT = 2000;
 var MAX_TITLE = 100;
 var TAPBACK_TYPES = ["love", "like", "dislike", "laugh", "emphasize", "question"];
+var TAPBACK_RANK = {
+  love: 0,
+  like: 1,
+  dislike: 2,
+  laugh: 3,
+  emphasize: 4,
+  question: 5
+};
 var LEGACY_TAPBACK_LABELS = {
   loved: "love",
   liked: "like",
@@ -14,6 +24,107 @@ var LEGACY_TAPBACK_LABELS = {
   emphasized: "emphasize",
   questioned: "question"
 };
+
+var IMG_EXT_RE = /\.(png|jpe?g|webp|gif|heic|heif|bmp)$/;
+var VID_EXT_RE = /\.(mp4|mov|m4v|webm|mkv|avi|3gp|ogv)$/;
+var AUD_EXT_RE = /\.(m4a|mp3|wav|ogg|opus|flac|aac|caf)$/;
+var DOC_EXT_RE = /\.(md|markdown|txt|pdf|docx?|rtf|csv|tsv|json|ya?ml|toml|xml|html?|log|org|rst|tex|xlsx?|pptx?)$/;
+var LEGACY_REACT_RE = /^([A-Za-z]+)(?:\s+(\d+))?$/;
+var SAFE_HTTP_URL_RE = /^https?:\/\/[^\s<>"]+$/i;
+var URL_SCAN_RE = /https?:\/\/[^\s<>"'`]+/gi;
+
+// --- bounded LRU cache helpers -------------------------------------------
+
+function createLruCache(maxEntries) {
+  return {
+    maxEntries: Math.max(1, Number(maxEntries) || MAX_CACHED_CHATS),
+    order: [],
+    entries: {}
+  };
+}
+
+function cacheGet(cache, key) {
+  if (!cache || !cache.entries || !key)
+    return undefined;
+  var k = String(key);
+  if (!Object.prototype.hasOwnProperty.call(cache.entries, k))
+    return undefined;
+  var order = cache.order;
+  if (Array.isArray(order)) {
+    var idx = order.indexOf(k);
+    if (idx >= 0 && idx !== order.length - 1) {
+      order.splice(idx, 1);
+      order.push(k);
+    }
+  }
+  return cache.entries[k];
+}
+
+function cacheSet(cache, key, value) {
+  var target = (cache && cache.entries && Array.isArray(cache.order))
+    ? cache
+    : createLruCache(MAX_CACHED_CHATS);
+  var k = String(key || "");
+  if (k === "")
+    return target;
+  var order = target.order;
+  var idx = order.indexOf(k);
+  if (idx >= 0)
+    order.splice(idx, 1);
+  order.push(k);
+  target.entries[k] = value;
+  var cap = Math.max(1, Number(target.maxEntries) || MAX_CACHED_CHATS);
+  while (order.length > cap) {
+    var oldest = order.shift();
+    if (oldest !== undefined)
+      delete target.entries[oldest];
+  }
+  return target;
+}
+
+function cachePutMap(prevMap, prevOrder, updates, maxEntries) {
+  var cap = Math.max(1, Number(maxEntries) || MAX_CACHED_THUMBS);
+  var curMap = prevMap || {};
+  var order = Array.isArray(prevOrder) ? prevOrder.slice() : Object.keys(curMap);
+  var changed = false;
+  var nextMap = null;
+  var keys = updates ? Object.keys(updates) : [];
+
+  for (var i = 0; i < keys.length; i++) {
+    var k = keys[i];
+    var v = updates[k];
+    if (k === "" || v === undefined || v === null || v === "")
+      continue;
+    if (curMap[k] !== v) {
+      if (nextMap === null)
+        nextMap = Object.assign({}, curMap);
+      nextMap[k] = v;
+      changed = true;
+    }
+    var idx = order.indexOf(k);
+    if (idx >= 0)
+      order.splice(idx, 1);
+    order.push(k);
+  }
+
+  if (order.length > cap) {
+    if (nextMap === null)
+      nextMap = Object.assign({}, curMap);
+    while (order.length > cap) {
+      var oldest = order.shift();
+      if (oldest !== undefined && Object.prototype.hasOwnProperty.call(nextMap, oldest)) {
+        delete nextMap[oldest];
+        changed = true;
+      }
+    }
+  }
+
+  return {
+    map: changed && nextMap !== null ? nextMap : curMap,
+    order: order,
+    changed: changed
+  };
+}
 
 // Neutralize HTML/QML rich-text markup before handing dynamic text to
 // Omarchy-owned components (tooltips, etc.) whose internal Text format
@@ -102,11 +213,11 @@ function attachmentKind(att) {
     return "image";
   var mime = String(att.mimeType || "").split(";")[0].trim().toLowerCase();
   var name = String(att.name || "").trim().toLowerCase();
-  if (mime.indexOf("image/") === 0 || /\.(png|jpe?g|webp|gif|heic|heif|bmp)$/.test(name))
+  if (mime.indexOf("image/") === 0 || IMG_EXT_RE.test(name))
     return "image";
-  if (mime.indexOf("video/") === 0 || /\.(mp4|mov|m4v|webm|mkv|avi|3gp|ogv)$/.test(name))
+  if (mime.indexOf("video/") === 0 || VID_EXT_RE.test(name))
     return "video";
-  if (mime.indexOf("audio/") === 0 || /\.(m4a|mp3|wav|ogg|opus|flac|aac|caf)$/.test(name))
+  if (mime.indexOf("audio/") === 0 || AUD_EXT_RE.test(name))
     return "audio";
   if (
     mime.indexOf("text/") === 0
@@ -114,7 +225,7 @@ function attachmentKind(att) {
     || mime === "application/json"
     || mime === "application/xml"
     || mime === "application/rtf"
-    || /\.(md|markdown|txt|pdf|docx?|rtf|csv|tsv|json|ya?ml|toml|xml|html?|log|org|rst|tex|xlsx?|pptx?)$/.test(name)
+    || DOC_EXT_RE.test(name)
   )
     return "document";
   return "file";
@@ -125,11 +236,11 @@ function normalizeReaction(raw) {
     var trimmed = raw.trim();
     if (trimmed === "")
       return null;
-    var match = /^([A-Za-z]+)(?:\s+(\d+))?$/.exec(trimmed);
+    var match = LEGACY_REACT_RE.exec(trimmed);
     if (!match)
       return null;
     var legacyType = LEGACY_TAPBACK_LABELS[match[1].toLowerCase()] || match[1].toLowerCase();
-    if (TAPBACK_TYPES.indexOf(legacyType) < 0)
+    if (TAPBACK_RANK[legacyType] === undefined)
       return null;
     return {
       type: legacyType,
@@ -143,7 +254,7 @@ function normalizeReaction(raw) {
     return null;
   var rtype = clampString(raw.type || "", 20).toLowerCase();
   var emoji = clampString(raw.emoji || "", 16);
-  if (TAPBACK_TYPES.indexOf(rtype) < 0 && !(rtype === "emoji" && emoji !== ""))
+  if (TAPBACK_RANK[rtype] === undefined && !(rtype === "emoji" && emoji !== ""))
     return null;
   var senders = [];
   var rawSenders = Array.isArray(raw.senders) ? raw.senders : [];
@@ -172,7 +283,7 @@ function userReactionType(reactions) {
 
 function applyReactionChange(reactions, reactionType, remove, youLabel) {
   var targetType = String(reactionType || "").toLowerCase();
-  if (TAPBACK_TYPES.indexOf(targetType) < 0)
+  if (TAPBACK_RANK[targetType] === undefined)
     return Array.isArray(reactions) ? reactions.slice() : [];
   var meName = String(youLabel || "You");
   var list = Array.isArray(reactions) ? reactions : [];
@@ -183,27 +294,36 @@ function applyReactionChange(reactions, reactionType, remove, youLabel) {
     var r = list[i];
     if (!r || !r.type)
       continue;
-    var senders = Array.isArray(r.senders) ? r.senders.slice() : [];
-    var count = Math.max(1, Number(r.count) || 1);
     var fromMe = r.fromMe === true;
+    var isTarget = (!remove && r.type === targetType);
+
+    if (!fromMe && !isTarget) {
+      next.push(r);
+      continue;
+    }
+
+    var senders = Array.isArray(r.senders) ? r.senders : [];
+    var count = Math.max(1, Number(r.count) || 1);
+    var nextSenders;
 
     // Strip any existing "fromMe" contribution before applying the new state
     if (fromMe) {
       count = Math.max(0, count - 1);
       fromMe = false;
-      var filtered = [];
+      nextSenders = [];
       for (var s = 0; s < senders.length; s++) {
         if (senders[s] !== meName && senders[s] !== "You")
-          filtered.push(senders[s]);
+          nextSenders.push(senders[s]);
       }
-      senders = filtered;
+    } else {
+      nextSenders = senders.slice();
     }
 
-    if (r.type === targetType && !remove) {
+    if (isTarget) {
       foundTarget = true;
       count += 1;
       fromMe = true;
-      senders.unshift(meName);
+      nextSenders.unshift(meName);
     }
 
     if (count > 0) {
@@ -211,7 +331,7 @@ function applyReactionChange(reactions, reactionType, remove, youLabel) {
         type: r.type,
         count: count,
         fromMe: fromMe,
-        senders: senders.slice(0, 12),
+        senders: nextSenders.length > 12 ? nextSenders.slice(0, 12) : nextSenders,
         emoji: r.emoji || ""
       });
     }
@@ -227,16 +347,20 @@ function applyReactionChange(reactions, reactionType, remove, youLabel) {
     });
   }
 
-  next.sort(function (a, b) {
-    var ai = TAPBACK_TYPES.indexOf(a.type);
-    var bi = TAPBACK_TYPES.indexOf(b.type);
-    if (ai < 0) ai = TAPBACK_TYPES.length;
-    if (bi < 0) bi = TAPBACK_TYPES.length;
-    if (ai !== bi) return ai - bi;
-    return String(a.emoji || "").localeCompare(String(b.emoji || ""));
-  });
+  if (next.length > 1) {
+    next.sort(function (a, b) {
+      var ai = TAPBACK_RANK[a.type];
+      var bi = TAPBACK_RANK[b.type];
+      if (ai === undefined) ai = TAPBACK_TYPES.length;
+      if (bi === undefined) bi = TAPBACK_TYPES.length;
+      if (ai !== bi) return ai - bi;
+      var ae = String(a.emoji || "");
+      var be = String(b.emoji || "");
+      return ae < be ? -1 : (ae > be ? 1 : 0);
+    });
+  }
 
-  return next.slice(0, 8);
+  return next.length > 8 ? next.slice(0, 8) : next;
 }
 
 function normalizeReplyTo(raw) {
@@ -310,48 +434,72 @@ function applyPendingReactions(messages, pendingReactions, chatGuid, nowMs, youL
   if (list.length === 0)
     return { messages: base, pendingReactions: [] };
 
-  var now = Number(nowMs) || Date.now();
-  var byGuid = {};
-  for (var m = 0; m < base.length; m++) {
-    if (base[m] && base[m].guid)
-      byGuid[base[m].guid] = base[m];
-  }
-
-  var kept = [];
-  var activeForGuid = {};
+  // Partition pending reactions first so empty/other-chat lists avoid scanning N messages.
+  var forChat = [];
+  var pendingByMsgGuid = {};
   for (var i = 0; i < list.length; i++) {
     var p = list[i];
     if (!p || !p.messageGuid)
       continue;
-    if (p.chatGuid !== chatGuid) {
-      kept.push(p);
+    if (p.chatGuid === chatGuid) {
+      forChat.push(p);
+      pendingByMsgGuid[p.messageGuid] = p;
+    }
+  }
+  if (forChat.length === 0)
+    return { messages: base, pendingReactions: list };
+
+  var now = Number(nowMs) || Date.now();
+  var serverByGuid = {};
+  var matchedIdx = [];
+  for (var m = 0; m < base.length; m++) {
+    var msg = base[m];
+    if (msg && msg.guid && pendingByMsgGuid[msg.guid]) {
+      serverByGuid[msg.guid] = msg;
+      matchedIdx.push(m);
+    }
+  }
+
+  var kept = [];
+  var activeForGuid = {};
+  var hasActiveOverlay = false;
+  for (var j = 0; j < list.length; j++) {
+    var item = list[j];
+    if (!item || !item.messageGuid)
+      continue;
+    if (item.chatGuid !== chatGuid) {
+      kept.push(item);
       continue;
     }
-    var target = byGuid[p.messageGuid];
+    var target = serverByGuid[item.messageGuid];
     if (target) {
       var serverMine = userReactionType(target.reactions);
-      var desiredMine = p.removed ? "" : p.reaction;
+      var desiredMine = item.removed ? "" : item.reaction;
       if (serverMine === desiredMine)
         continue;
     }
-    if (p.confirmed && (now - (Number(p.sentAtMs) || 0)) > 20000)
+    if (item.confirmed && (now - (Number(item.sentAtMs) || 0)) > 20000)
       continue;
-    kept.push(p);
-    activeForGuid[p.messageGuid] = p;
+    kept.push(item);
+    activeForGuid[item.messageGuid] = item;
+    if (target)
+      hasActiveOverlay = true;
   }
 
-  var out = [];
-  for (var k = 0; k < base.length; k++) {
-    var msg = base[k];
-    var pend = msg && msg.guid ? activeForGuid[msg.guid] : null;
-    if (!pend) {
-      out.push(msg);
+  if (!hasActiveOverlay)
+    return { messages: base, pendingReactions: kept };
+
+  var out = base.slice();
+  for (var k = 0; k < matchedIdx.length; k++) {
+    var idx = matchedIdx[k];
+    var orig = out[idx];
+    var pend = activeForGuid[orig.guid];
+    if (!pend)
       continue;
-    }
-    out.push(Object.assign({}, msg, {
-      reactions: applyReactionChange(msg.reactions, pend.reaction, pend.removed === true, youLabel),
-      pending: msg.pending === true
-    }));
+    out[idx] = Object.assign({}, orig, {
+      reactions: applyReactionChange(orig.reactions, pend.reaction, pend.removed === true, youLabel),
+      pending: orig.pending === true
+    });
   }
   return { messages: out, pendingReactions: kept };
 }
@@ -487,6 +635,135 @@ function formatBubbleTime(tsMs, locale) {
   return locale ? d.toLocaleTimeString(locale, "h:mm AP") : d.toTimeString().slice(0, 5);
 }
 
+function formatTimestampHeader(tsMs, nowMs, locale) {
+  var t = Number(tsMs) || 0;
+  if (t <= 0)
+    return "";
+  var rel = formatRelativeTime(t, nowMs, locale);
+  var bt = formatBubbleTime(t, locale);
+  if (rel !== "" && bt !== "" && rel !== bt)
+    return rel + " · " + bt;
+  return rel || bt;
+}
+
+function chatsEqual(a, b) {
+  if (a === b)
+    return true;
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length)
+    return false;
+  for (var i = 0; i < a.length; i++) {
+    var x = a[i];
+    var y = b[i];
+    if (x === y)
+      continue;
+    if (!x || !y)
+      return false;
+    if (
+      x.guid !== y.guid
+      || x.title !== y.title
+      || x.subtitle !== y.subtitle
+      || x.handle !== y.handle
+      || x.isGroup !== y.isGroup
+      || x.participantCount !== y.participantCount
+      || x.lastText !== y.lastText
+      || x.lastDateMs !== y.lastDateMs
+      || x.lastFromMe !== y.lastFromMe
+      || x.unread !== y.unread
+    )
+      return false;
+  }
+  return true;
+}
+
+function reactionsEqual(a, b) {
+  var al = Array.isArray(a) ? a.length : 0;
+  var bl = Array.isArray(b) ? b.length : 0;
+  if (al !== bl)
+    return false;
+  for (var i = 0; i < al; i++) {
+    var x = a[i];
+    var y = b[i];
+    if (x === y)
+      continue;
+    if (!x || !y)
+      return false;
+    if (x.type !== y.type || x.count !== y.count || x.fromMe !== y.fromMe || x.emoji !== y.emoji)
+      return false;
+    var xs = Array.isArray(x.senders) ? x.senders : [];
+    var ys = Array.isArray(y.senders) ? y.senders : [];
+    if (xs.length !== ys.length)
+      return false;
+    for (var s = 0; s < xs.length; s++) {
+      if (xs[s] !== ys[s])
+        return false;
+    }
+  }
+  return true;
+}
+
+function attachmentsEqual(a, b) {
+  var al = Array.isArray(a) ? a.length : 0;
+  var bl = Array.isArray(b) ? b.length : 0;
+  if (al !== bl)
+    return false;
+  for (var i = 0; i < al; i++) {
+    var x = a[i];
+    var y = b[i];
+    if (x === y)
+      continue;
+    if (!x || !y)
+      return false;
+    if (
+      x.guid !== y.guid
+      || x.name !== y.name
+      || x.mimeType !== y.mimeType
+      || x.totalBytes !== y.totalBytes
+      || x.isImage !== y.isImage
+      || x.kind !== y.kind
+      || x.thumbPath !== y.thumbPath
+    )
+      return false;
+  }
+  return true;
+}
+
+function messagesEqual(a, b) {
+  if (a === b)
+    return true;
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length)
+    return false;
+  for (var i = 0; i < a.length; i++) {
+    var x = a[i];
+    var y = b[i];
+    if (x === y)
+      continue;
+    if (!x || !y)
+      return false;
+    if (
+      x.guid !== y.guid
+      || x.text !== y.text
+      || x.isFromMe !== y.isFromMe
+      || x.dateMs !== y.dateMs
+      || x.dateDeliveredMs !== y.dateDeliveredMs
+      || x.dateReadMs !== y.dateReadMs
+      || x.senderName !== y.senderName
+      || (x.pending === true) !== (y.pending === true)
+    )
+      return false;
+    var xr = x.replyTo;
+    var yr = y.replyTo;
+    if (Boolean(xr) !== Boolean(yr))
+      return false;
+    if (xr && yr && (xr.guid !== yr.guid || xr.senderName !== yr.senderName || xr.text !== yr.text || xr.isFromMe !== yr.isFromMe))
+      return false;
+    if (!attachmentsEqual(x.attachments, y.attachments))
+      return false;
+    if (!reactionsEqual(x.reactions, y.reactions))
+      return false;
+  }
+  return true;
+}
+
 function showTimeBreak(prevMs, currMs) {
   if (!prevMs)
     return true;
@@ -504,6 +781,10 @@ function fileUrl(localPath) {
 
 function pendingMatchesServer(item, serverMessages) {
   var guids = Array.isArray(item.serverGuids) ? item.serverGuids : [];
+  var itemText = String(item.text || "").trim();
+  var hasText = String(item.text || "") !== "";
+  var hasFile = String(item.fileName || "") !== "";
+  var minDate = item.sentAtMs - 15000;
   for (var i = 0; i < serverMessages.length; i++) {
     var m = serverMessages[i];
     if (!m)
@@ -512,11 +793,9 @@ function pendingMatchesServer(item, serverMessages) {
       return true;
     if (!m.isFromMe)
       continue;
-    if (m.dateMs > 0 && m.dateMs < item.sentAtMs - 15000)
+    if (m.dateMs > 0 && m.dateMs < minDate)
       continue;
-    var hasText = String(item.text || "") !== "";
-    var hasFile = String(item.fileName || "") !== "";
-    if (hasText && String(m.text || "").trim() === String(item.text || "").trim())
+    if (hasText && String(m.text || "").trim() === itemText)
       return true;
     if (!hasText && hasFile && Array.isArray(m.attachments) && m.attachments.length > 0)
       return true;
@@ -525,10 +804,48 @@ function pendingMatchesServer(item, serverMessages) {
 }
 
 function mergePendingMessages(serverMessages, pendingList, chatGuid, nowMs) {
-  var base = Array.isArray(serverMessages) ? serverMessages.slice() : [];
-  var keptPending = [];
-  var now = Number(nowMs) || Date.now();
+  var src = Array.isArray(serverMessages) ? serverMessages : [];
   var list = Array.isArray(pendingList) ? pendingList : [];
+  if (list.length === 0)
+    return { messages: src, pending: [] };
+
+  // Fast path: if no pending message belongs to this chat, avoid copying/scanning src.
+  var minSentAt = Infinity;
+  var hasForChat = false;
+  for (var c = 0; c < list.length; c++) {
+    var cand = list[c];
+    if (cand && cand.chatGuid === chatGuid) {
+      hasForChat = true;
+      var sat = Number(cand.sentAtMs) || 0;
+      if (sat < minSentAt)
+        minSentAt = sat;
+    }
+  }
+  if (!hasForChat)
+    return { messages: src, pending: list };
+
+  // Single O(N) pass over serverMessages to build O(1) guid lookup + recent outgoing slice.
+  var serverGuidSet = {};
+  var recentMe = [];
+  var cutoffMs = minSentAt - 15000;
+  for (var s = 0; s < src.length; s++) {
+    var sm = src[s];
+    if (!sm)
+      continue;
+    if (sm.guid)
+      serverGuidSet[sm.guid] = true;
+    if (sm.isFromMe && (sm.dateMs === 0 || sm.dateMs >= cutoffMs)) {
+      recentMe.push({
+        dateMs: sm.dateMs,
+        trimmedText: String(sm.text || "").trim(),
+        hasAtts: Array.isArray(sm.attachments) && sm.attachments.length > 0
+      });
+    }
+  }
+
+  var keptPending = [];
+  var appended = null;
+  var now = Number(nowMs) || Date.now();
 
   for (var i = 0; i < list.length; i++) {
     var item = list[i];
@@ -538,10 +855,41 @@ function mergePendingMessages(serverMessages, pendingList, chatGuid, nowMs) {
       keptPending.push(item);
       continue;
     }
-    if (pendingMatchesServer(item, base))
+
+    var matched = false;
+    var guids = Array.isArray(item.serverGuids) ? item.serverGuids : [];
+    for (var g = 0; g < guids.length; g++) {
+      if (serverGuidSet[guids[g]]) {
+        matched = true;
+        break;
+      }
+    }
+    if (!matched && recentMe.length > 0) {
+      var rawText = String(item.text || "");
+      var hasText = rawText !== "";
+      var trimmedItemText = hasText ? rawText.trim() : "";
+      var hasFile = String(item.fileName || "") !== "";
+      var itemCutoff = item.sentAtMs - 15000;
+      for (var r = 0; r < recentMe.length; r++) {
+        var rm = recentMe[r];
+        if (rm.dateMs > 0 && rm.dateMs < itemCutoff)
+          continue;
+        if (hasText && rm.trimmedText === trimmedItemText) {
+          matched = true;
+          break;
+        }
+        if (!hasText && hasFile && rm.hasAtts) {
+          matched = true;
+          break;
+        }
+      }
+    }
+
+    if (matched)
       continue;
     if (item.confirmed && (now - item.sentAtMs) > 30000)
       continue;
+
     keptPending.push(item);
     var atts = [];
     if (item.fileName) {
@@ -560,7 +908,9 @@ function mergePendingMessages(serverMessages, pendingList, chatGuid, nowMs) {
         thumbPath: (item.isImage === true || pendingKind === "image") ? String(item.filePath || "") : ""
       });
     }
-    base.push({
+    if (appended === null)
+      appended = src.slice();
+    appended.push({
       guid: item.localId,
       text: String(item.text || ""),
       isFromMe: true,
@@ -574,7 +924,7 @@ function mergePendingMessages(serverMessages, pendingList, chatGuid, nowMs) {
       pending: !item.confirmed
     });
   }
-  return { messages: base, pending: keptPending };
+  return { messages: appended !== null ? appended : src, pending: keptPending };
 }
 
 function collectMissingThumbGuids(messages, thumbPaths, thumbFailed, maxCount) {
@@ -587,53 +937,102 @@ function collectMissingThumbGuids(messages, thumbPaths, thumbFailed, maxCount) {
   // Newest messages first so images currently visible at the bottom load first.
   for (var i = list.length - 1; i >= 0 && out.length < cap; i--) {
     var m = list[i];
-    var atts = m && Array.isArray(m.attachments) ? m.attachments : [];
+    var atts = m ? m.attachments : null;
+    if (!atts || atts.length === 0)
+      continue;
     for (var j = atts.length - 1; j >= 0 && out.length < cap; j--) {
       var a = atts[j];
-      if (!a || a.isImage !== true)
+      if (!a || a.isImage !== true || a.thumbPath)
         continue;
-      var g = String(a.guid || "");
-      if (g === "" || seen[g])
+      var g = a.guid;
+      if (!g || seen[g] || known[g] || failed[g])
         continue;
-      if (a.thumbPath || known[g] || failed[g])
+      var gs = String(g);
+      if (gs === "")
         continue;
-      seen[g] = true;
-      out.push(g);
+      seen[gs] = true;
+      out.push(gs);
     }
   }
   return out;
 }
 
 function isSafeHttpUrl(url) {
-  return /^https?:\/\/[^\s<>"]+$/i.test(String(url || "").trim());
+  return SAFE_HTTP_URL_RE.test(String(url || "").trim());
 }
 
 function extractLinks(text) {
   var s = String(text || "");
-  if (s === "" || s.indexOf("://") < 0)
+  if (s.length < 10 || s.indexOf("://") < 0)
     return [];
-  var re = /https?:\/\/[^\s<>"'`]+/gi;
+  URL_SCAN_RE.lastIndex = 0;
   var match;
-  var seen = {};
+  var seen = null;
   var out = [];
-  while ((match = re.exec(s)) !== null && out.length < 5) {
+  while ((match = URL_SCAN_RE.exec(s)) !== null && out.length < 5) {
     var raw = match[0];
-    // Strip trailing sentence punctuation and unbalanced closing parens
-    while (raw.length > 0) {
-      if (/[.,!?;:'"]$/.test(raw)) {
-        raw = raw.slice(0, -1);
-      } else if (raw.endsWith(")") && (raw.split("(").length - 1) < (raw.split(")").length - 1)) {
-        raw = raw.slice(0, -1);
+    var end = raw.length;
+    var openParens = -1;
+    var closeParens = 0;
+    // Strip trailing sentence punctuation and unbalanced closing parens in O(L)
+    while (end > 0) {
+      var ch = raw.charCodeAt(end - 1);
+      // . , ! ? ; : ' "
+      if (ch === 46 || ch === 44 || ch === 33 || ch === 63 || ch === 59 || ch === 58 || ch === 39 || ch === 34) {
+        end--;
+      } else if (ch === 41) { // ')'
+        if (openParens < 0) {
+          openParens = 0;
+          closeParens = 0;
+          for (var k = 0; k < end; k++) {
+            var c = raw.charCodeAt(k);
+            if (c === 40) openParens++;
+            else if (c === 41) closeParens++;
+          }
+        }
+        if (openParens < closeParens) {
+          closeParens--;
+          end--;
+        } else {
+          break;
+        }
       } else {
         break;
       }
     }
-    if (!isSafeHttpUrl(raw) || seen[raw])
+    if (end !== raw.length)
+      raw = raw.slice(0, end);
+    // URL_SCAN_RE already matched ^https?://[^\s<>"'`]+$; verify non-empty host/path
+    var c4 = raw.charCodeAt(4);
+    var schemeLen = (c4 === 115 || c4 === 83) ? 8 : 7; // "https://" vs "http://"
+    if (raw.length <= schemeLen)
       continue;
-    seen[raw] = true;
-    var display = raw.replace(/^https?:\/\/(?:www\.)?/i, "");
-    if (display.length > 48)
-      display = display.slice(0, 45) + "...";
+    if (out.length === 1) {
+      if (out[0].url === raw)
+        continue;
+    } else if (out.length > 1) {
+      if (seen === null) {
+        seen = {};
+        for (var u = 0; u < out.length; u++)
+          seen[out[u].url] = true;
+      }
+      if (seen[raw])
+        continue;
+      seen[raw] = true;
+    }
+    var dispStart = schemeLen;
+    if (
+      raw.length >= dispStart + 4
+      && (raw.charCodeAt(dispStart) === 119 || raw.charCodeAt(dispStart) === 87)
+      && (raw.charCodeAt(dispStart + 1) === 119 || raw.charCodeAt(dispStart + 1) === 87)
+      && (raw.charCodeAt(dispStart + 2) === 119 || raw.charCodeAt(dispStart + 2) === 87)
+      && raw.charCodeAt(dispStart + 3) === 46
+    ) {
+      dispStart += 4;
+    }
+    var display = raw.length - dispStart > 48
+      ? raw.slice(dispStart, dispStart + 45) + "..."
+      : raw.slice(dispStart);
     out.push({ url: raw, display: display });
   }
   return out;
