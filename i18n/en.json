@@ -87,5 +87,6 @@
   "error.newChat": "Could not start conversation. Check the address or try SMS.",
   "error.file": "Selected file could not be attached.",
   "error.attachment": "Could not open attachment.",
-  "error.picker": "File picker is unavailable."
+  "error.picker": "File picker is unavailable.",
+  "error.prefs": "Could not save preferences."
 }

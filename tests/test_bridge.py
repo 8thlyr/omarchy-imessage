@@ -447,6 +447,15 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(out3["notifiedCount"], 0)
         self.assertEqual(len(log_file.read_text(encoding="utf-8").splitlines()), 1)
 
+    def test_set_muted_reports_write_failure(self) -> None:
+        blocked = Path(self.tmp.name) / "blocked"
+        blocked.write_text("not a directory", encoding="utf-8")
+        self.env["XDG_STATE_HOME"] = str(blocked / "state")
+        rc, out, _ = self.run_bridge("set-muted", "true")
+        self.assertNotEqual(rc, 0)
+        self.assertFalse(out["ok"])
+        self.assertEqual(out["error"], "prefs")
+
     def test_new_chat_creates_new_and_reuses_existing_and_check_passes(self) -> None:
         # 1. Brand-new number creates via POST /api/v1/chat/new with service=SMS + attachment
         img = Path(self.tmp.name) / "hello.png"
