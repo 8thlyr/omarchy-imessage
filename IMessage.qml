@@ -98,6 +98,8 @@ Panel {
 
   property bool fetchingChats: false
   property bool fetchingMessages: false
+  property int messagesGeneration: 0
+  property int thumbsGeneration: 0
   property bool sending: false
   property bool reacting: false
   property bool openingAttachment: false
@@ -215,6 +217,7 @@ Panel {
     if (c === "unreadable") return strings.t("error.unreadable");
     if (c === "file") return d !== "" ? d : strings.t("error.file");
     if (c === "picker") return strings.t("error.picker");
+    if (c === "prefs") return strings.t("error.prefs");
     if (c === "newChat" || c === "args") return d !== "" ? d : strings.t("error.newChat");
     if (c === "http") return d !== "" ? (strings.t("error.http") + " (" + d + ")") : strings.t("error.http");
     return strings.t("error.network");
@@ -257,6 +260,7 @@ Panel {
     if (muteProcess.running)
       return;
     var nextMuted = !panel.muted;
+    muteProcess.prevMuted = panel.muted;
     panel.muted = nextMuted;
     panel._mutedLoaded = true;
     muteProcess.command = ["python3", panel.bridgePath, "set-muted", nextMuted ? "true" : "false"];
@@ -535,6 +539,8 @@ Panel {
     postSendRefreshTimer.stop();
     messagesTimeout.stop();
     thumbFlushTimer.stop();
+    panel.messagesGeneration++;
+    panel.thumbsGeneration++;
     if (messagesProcess.running)
       messagesProcess.running = false;
     if (thumbsProcess.running)
@@ -673,14 +679,10 @@ Panel {
       "python3",
       panel.bridgePath,
       "new-chat",
-      "--to",
-      toText,
-      "--text",
-      msgText,
-      "--file",
-      filePath,
-      "--service",
-      panel.composeService
+      "--to=" + toText,
+      "--text=" + msgText,
+      "--file=" + filePath,
+      "--service=" + panel.composeService
     ];
     newChatProcess.running = true;
   }
@@ -698,6 +700,8 @@ Panel {
     postSendRefreshTimer.stop();
     messagesTimeout.stop();
     thumbFlushTimer.stop();
+    panel.messagesGeneration++;
+    panel.thumbsGeneration++;
     messagesProcess.running = false;
     thumbsProcess.running = false;
     panel.fetchingMessages = false;
@@ -724,6 +728,9 @@ Panel {
       return;
     panel.fetchingMessages = true;
     panel._pendingScrollBottom = !!scrollAfter;
+    panel.messagesGeneration++;
+    messagesProcess.requestGen = panel.messagesGeneration;
+    messagesProcess.requestChatGuid = panel.activeChat.guid;
     messagesTimeout.restart();
     messagesProcess.command = [
       "python3",
@@ -738,7 +745,11 @@ Panel {
 
   property bool _pendingScrollBottom: false
 
-  function applyMessagesPayload(raw) {
+  function applyMessagesPayload(raw, chatGuid, gen) {
+    if (gen !== panel.messagesGeneration)
+      return;
+    if (!panel.activeChat || chatGuid !== panel.activeChat.guid)
+      return;
     panel.fetchingMessages = false;
     messagesTimeout.stop();
     var parsed;
@@ -823,6 +834,8 @@ Panel {
     var nextInFlight = {};
     for (var j = 0; j < missing.length; j++)
       nextInFlight[missing[j]] = true;
+    panel.thumbsGeneration++;
+    thumbsProcess.requestGen = panel.thumbsGeneration;
     panel._thumbsChatGuid = chatGuid;
     panel._thumbsInFlight = nextInFlight;
     thumbsProcess.command = ["python3", panel.bridgePath, "fetch-thumbs"].concat(missing);
@@ -942,13 +955,11 @@ Panel {
       panel.bridgePath,
       "send",
       panel.activeChat.guid,
-      "--text",
-      text,
-      "--file",
-      filePath
+      "--text=" + text,
+      "--file=" + filePath
     ];
     if (replyGuid !== "") {
-      sendArgs.push("--reply-to", replyGuid);
+      sendArgs.push("--reply-to=" + replyGuid);
     }
     sendProcess.command = sendArgs;
     sendProcess.running = true;
@@ -1143,6 +1154,8 @@ Panel {
       panel.refreshChats(true);
       return;
     }
+    panel.messagesGeneration++;
+    panel.thumbsGeneration++;
     chatsProcess.running = false;
     messagesProcess.running = false;
     thumbsProcess.running = false;
@@ -1488,13 +1501,17 @@ Panel {
 
   Process {
     id: messagesProcess
+    property int requestGen: 0
+    property string requestChatGuid: ""
     stdout: StdioCollector { id: messagesOut; waitForEnd: true }
     stderr: StdioCollector { waitForEnd: true }
     onExited: function (exitCode) {
+      if (messagesProcess.requestGen !== panel.messagesGeneration)
+        return;
       if (!panel.fetchingMessages)
         return;
       if (messagesOut.text && messagesOut.text.trim() !== "") {
-        panel.applyMessagesPayload(messagesOut.text);
+        panel.applyMessagesPayload(messagesOut.text, messagesProcess.requestChatGuid, messagesProcess.requestGen);
       } else {
         panel.fetchingMessages = false;
         messagesTimeout.stop();
@@ -1505,6 +1522,7 @@ Panel {
 
   Process {
     id: thumbsProcess
+    property int requestGen: 0
     stdout: SplitParser {
       onRead: function (line) {
         panel.handleThumbLine(line);
@@ -1512,6 +1530,8 @@ Panel {
     }
     stderr: StdioCollector { waitForEnd: true }
     onExited: function () {
+      if (thumbsProcess.requestGen !== panel.thumbsGeneration)
+        return;
       panel.flushThumbUpdates();
       panel._thumbsInFlight = ({});
     }
@@ -1618,8 +1638,25 @@ Panel {
 
   Process {
     id: muteProcess
-    stdout: StdioCollector { waitForEnd: true }
+    property bool prevMuted: false
+    stdout: StdioCollector { id: muteOut; waitForEnd: true }
     stderr: StdioCollector { waitForEnd: true }
+    onExited: function (exitCode) {
+      if (exitCode === 0)
+        return;
+      var code = "network";
+      var detail = "";
+      try {
+        var parsed = M.parseJson(muteOut.text);
+        if (parsed && parsed.error)
+          code = parsed.error;
+        if (parsed && parsed.detail)
+          detail = String(parsed.detail);
+      } catch (_e) {}
+      panel.muted = muteProcess.prevMuted;
+      panel._mutedLoaded = false;
+      panel.errorText = panel.errorMessage(code, detail);
+    }
   }
 
   Process {

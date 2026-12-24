@@ -2510,7 +2510,10 @@ def cmd_set_muted(args: argparse.Namespace) -> None:
     val = str(args.state).strip().lower() in ("1", "true", "yes", "on")
     prefs = load_json_file(PREFS_FILE)
     prefs["muted"] = val
-    save_json_atomic(PREFS_FILE, prefs)
+    try:
+        save_json_atomic(PREFS_FILE, prefs)
+    except OSError as exc:
+        fail("prefs", str(exc))
     emit({"ok": True, "muted": val})
 
 
