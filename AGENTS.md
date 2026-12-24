@@ -7,9 +7,9 @@ Omarchy shell bar plugin (`8thlyr.imessage`) for BlueBubbles iMessage/SMS server
 - `manifest.json` — Omarchy bar-widget manifest (`8thlyr.imessage`)
 - `IMessage.qml` — `Panel` + `KeyboardPanel` UI, IPC (`open`, `close`, `toggle`, `unread`, `openChat`, `compose`, `refresh`), inbox, compose view, async thumbnail streaming, optimistic sends, clickable links, fast `WheelHandler` scrolling
 - `IMessage.js` — pure parsing, bounds checks, markup neutralization, URL extraction, contact/chat suggestion filtering, optimistic message reconciliation, timestamp formatting
-- `bridge.py` — zero-dependency Python 3 CLI for BlueBubbles 1.9+ REST API (`chats`, `messages`, `fetch-thumbs`, `send`, `new-chat`, `contacts`, `open-attachment`, `pick-file`, `paste-clipboard`, `set-alias`, `set-muted`, `check`)
+- `bridge.py` — zero-dependency Python 3 CLI for BlueBubbles 1.9+ REST API (`chats`, `messages`, `fetch-thumbs`, `send`, `react`, `new-chat`, `contacts`, `import-vcard`, `pick-vcard`, `open-attachment`, `pick-file`, `paste-clipboard`, `set-alias`, `set-muted`, `check`)
 - `i18n/en.json` — English translation strings
-- `install.sh` — installs into `~/.config/omarchy/plugins/8thlyr.imessage`, optionally writes `0600` config (`--from-imessage-box`, `--url`, `--password-file`, `--password-stdin`), validates, places on bar, restarts shell, and supports `--check`
+- `install.sh` — installs into `~/.config/omarchy/plugins/8thlyr.imessage`, optionally writes `0600` config (`--from-imessage-box`, `--url`, `--password-file`, `--password-stdin`), validates, optionally imports contacts (`--import-contacts <file> [--push-to-server]`), optionally places on bar (`--put`/`--after <widget-id>`), optionally restarts shell (`--restart`), and supports `--check`
 - `tests/` — JS unit + QML safety audit (`node --test tests/imessage.test.mjs`) and Python mock-server integration suite (`python3 tests/test_bridge.py -v`)
 
 ## Checks (run before every push/deploy)
