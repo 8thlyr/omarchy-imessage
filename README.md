@@ -107,7 +107,7 @@ Get full contact names everywhere in ~15 seconds without turning on iCloud sync 
 | Context | Action |
 |---|---|
 | Bar icon | Left-click toggles panel; right-click refreshes |
-| Inbox | `j` / `k` or arrows move, `Enter` opens, `n` new message, `r` refresh, `Esc` close |
+| Inbox | `j` / `k` or arrows move, `Enter` opens, `/` or `Ctrl+K` searches, `Alt+U` / `Ctrl+U` jumps to the next unread thread, `n` new message, `r` refresh, `Esc` clears search or closes |
 | Thread / Compose | `Enter` sends, `Esc` clears or goes back, `Ctrl+V` / `Ctrl+Shift+V` pastes text (or attaches clipboard image when no text is present) |
 | Messages | Click any thumbnail for full resolution (`xdg-open`); click any `http(s)` link for default browser |
 | Notifications | Click a notification to jump straight to that thread; toggle mute from the bell icon in the inbox header |
