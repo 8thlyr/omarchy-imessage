@@ -1271,5 +1271,157 @@ class BridgeTest(unittest.TestCase):
             srv.server_close()
 
 
+    def test_notification_watermark_advances_only_after_delivery(self) -> None:
+        failing = Path(self.tmp.name) / "fake-notify-fail"
+        failing.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+        os.chmod(failing, 0o755)
+        self.env["OMARCHY_IMESSAGE_NOTIFY_BIN"] = str(failing)
+
+        # First run seeds baseline watermarks.
+        rc, out0, _ = self.run_bridge("chats", "--limit", "10", "--notify")
+        self.assertEqual(rc, 0)
+        self.assertEqual(out0["notifiedCount"], 0)
+        notified_path = Path(self.env["XDG_STATE_HOME"]) / "omarchy-imessage" / "notified.json"
+        before = json.loads(notified_path.read_text(encoding="utf-8"))
+        self.assertEqual(before["iMessage;-;+16305550142"], 1797300000000)
+
+        # New incoming message; failed notification must leave the watermark alone.
+        self.mock.chats_data[0]["lastMessage"]["dateCreated"] = 1797300500000
+        self.mock.chats_data[0]["lastMessage"]["text"] = "Ping"
+        self.mock.messages_data = [{
+            "guid": "m-ping",
+            "text": "Ping",
+            "isFromMe": False,
+            "dateCreated": 1797300500000,
+            "associatedMessageType": None,
+            "associatedMessageGuid": None,
+            "handle": {"address": "+16305550142"},
+            "attachments": [],
+        }]
+        rc, out1, _ = self.run_bridge("chats", "--limit", "10", "--notify")
+        self.assertEqual(rc, 0)
+        self.assertEqual(out1["notifiedCount"], 0)
+        after_fail = json.loads(notified_path.read_text(encoding="utf-8"))
+        self.assertEqual(after_fail["iMessage;-;+16305550142"], 1797300000000)
+
+        # Notification now succeeds: the same alert is retried, then watermark advances.
+        log_file = Path(self.tmp.name) / "notif-ok.jsonl"
+        ok_bin = Path(self.tmp.name) / "fake-notify-ok"
+        ok_bin.write_text(
+            f"#!/usr/bin/env python3\n"
+            f"import json, sys\n"
+            f"with open({str(log_file)!r}, 'a', encoding='utf-8') as f:\n"
+            f"    f.write(json.dumps(sys.argv[1:]) + '\\n')\n",
+            encoding="utf-8",
+        )
+        os.chmod(ok_bin, 0o755)
+        self.env["OMARCHY_IMESSAGE_NOTIFY_BIN"] = str(ok_bin)
+        rc, out2, _ = self.run_bridge("chats", "--limit", "10", "--notify")
+        self.assertEqual(rc, 0)
+        self.assertEqual(out2["notifiedCount"], 1)
+        lines = [json.loads(l) for l in log_file.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(len(lines), 1)
+        after_ok = json.loads(notified_path.read_text(encoding="utf-8"))
+        self.assertEqual(after_ok["iMessage;-;+16305550142"], 1797300500000)
+
+    def test_capped_notifications_are_retried_not_dropped(self) -> None:
+        log_file = Path(self.tmp.name) / "notif-cap.jsonl"
+        fake_bin = Path(self.tmp.name) / "fake-notify-cap"
+        fake_bin.write_text(
+            f"#!/usr/bin/env python3\n"
+            f"import json, sys\n"
+            f"with open({str(log_file)!r}, 'a', encoding='utf-8') as f:\n"
+            f"    f.write(json.dumps(sys.argv[1:]) + '\\n')\n",
+            encoding="utf-8",
+        )
+        os.chmod(fake_bin, 0o755)
+        self.env["OMARCHY_IMESSAGE_NOTIFY_BIN"] = str(fake_bin)
+
+        for i, addr in enumerate(["+15550000003", "+15550000004"]):
+            self.mock.chats_data.append({
+                "guid": f"iMessage;-;{addr}",
+                "displayName": "",
+                "chatIdentifier": addr,
+                "style": 45,
+                "isArchived": False,
+                "participants": [{"address": addr}],
+                "lastMessage": {
+                    "guid": f"m-extra-{i}",
+                    "text": "Old",
+                    "isFromMe": False,
+                    "dateCreated": 1797295000000 + i,
+                    "attachments": [],
+                },
+            })
+        rc, out0, _ = self.run_bridge("chats", "--limit", "10", "--notify")
+        self.assertEqual(rc, 0)
+        self.assertEqual(out0["notifiedCount"], 0)
+
+        new_ms = 1797302000000
+        idx = 0
+        for row in self.mock.chats_data:
+            if row.get("isArchived"):
+                continue
+            row["lastMessage"]["dateCreated"] = new_ms + idx
+            row["lastMessage"]["text"] = f"Ping {idx}"
+            idx += 1
+        self.mock.messages_data = [{
+            "guid": "m-ping-all",
+            "text": "Ping",
+            "isFromMe": False,
+            "dateCreated": new_ms + 10,
+            "associatedMessageType": None,
+            "associatedMessageGuid": None,
+            "handle": {"address": "+16305550142"},
+            "attachments": [],
+        }]
+
+        # Four candidates, cap is three: the fourth must stay pending.
+        rc, out1, _ = self.run_bridge("chats", "--limit", "10", "--notify")
+        self.assertEqual(rc, 0)
+        self.assertEqual(out1["notifiedCount"], 3)
+        rc, out2, _ = self.run_bridge("chats", "--limit", "10", "--notify")
+        self.assertEqual(rc, 0)
+        self.assertEqual(out2["notifiedCount"], 1)
+        lines = [json.loads(l) for l in log_file.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(len(lines), 4)
+
+    def test_import_vcard_merges_prior_imports(self) -> None:
+        first = Path(self.tmp.name) / "first.vcf"
+        first.write_text(
+            "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:First Person\r\nTEL:+16305550142\r\nEND:VCARD\r\n",
+            encoding="utf-8",
+        )
+        second = Path(self.tmp.name) / "second.vcf"
+        second.write_text(
+            "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Second Person\r\nTEL:+18475550199\r\nEND:VCARD\r\n",
+            encoding="utf-8",
+        )
+        updated = Path(self.tmp.name) / "updated.vcf"
+        updated.write_text(
+            "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:First Updated\r\nTEL:+16305550142\r\nEND:VCARD\r\n",
+            encoding="utf-8",
+        )
+        rc1, out1, _ = self.run_bridge("import-vcard", str(first))
+        self.assertEqual(rc1, 0)
+        self.assertEqual(out1["handlesImported"], 1)
+        rc2, out2, _ = self.run_bridge("import-vcard", str(second))
+        self.assertEqual(rc2, 0)
+        self.assertEqual(out2["handlesImported"], 1)
+        imported_path = self.cfg_dir / "imported-contacts.json"
+        imported = json.loads(imported_path.read_text(encoding="utf-8"))
+        self.assertEqual(imported["+16305550142"], "First Person")
+        self.assertEqual(imported["+18475550199"], "Second Person")
+
+        rc3, out3, _ = self.run_bridge("import-vcard", str(updated))
+        self.assertEqual(rc3, 0)
+        self.assertEqual(out3["handlesImported"], 1)
+        rc4, contacts_out, _ = self.run_bridge("contacts")
+        self.assertEqual(rc4, 0)
+        by_handle = {c["handle"]: c["name"] for c in contacts_out["contacts"]}
+        self.assertEqual(by_handle["+16305550142"], "First Updated")
+        self.assertEqual(by_handle["+18475550199"], "Second Person")
+
+
 if __name__ == "__main__":
     unittest.main()

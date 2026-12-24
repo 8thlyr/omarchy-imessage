@@ -428,6 +428,61 @@ test("chatsEqual, messagesEqual, formatTimestampHeader, and zero-copy fast paths
   assert.ok(hdr.length > 0);
 });
 
+test("nextUnreadIndex finds the next unread thread with wraparound", () => {
+  const chats = [
+    { guid: "a", unread: false },
+    { guid: "b", unread: true },
+    { guid: "c", unread: false },
+    { guid: "d", unread: true }
+  ];
+  assert.equal(M.nextUnreadIndex(chats, 0), 1);
+  assert.equal(M.nextUnreadIndex(chats, 2), 3);
+  assert.equal(M.nextUnreadIndex(chats, 4), 1); // wraps to start
+  assert.equal(M.nextUnreadIndex(chats, -3), 1);
+  assert.equal(M.nextUnreadIndex([{ guid: "x", unread: false }], 0), -1);
+  assert.equal(M.nextUnreadIndex([], 0), -1);
+});
+
+test("IMessage.qml process guards, send timeout, and inbox shortcuts", () => {
+  const qml = fs.readFileSync(path.join(repoRoot, "IMessage.qml"), "utf8");
+  const blockFrom = (start) => {
+    const open = qml.indexOf("{", start);
+    let depth = 0;
+    for (let i = open; i < qml.length; i++) {
+      if (qml[i] === "{") depth++;
+      else if (qml[i] === "}") {
+        depth--;
+        if (depth === 0) return qml.slice(start, i + 1);
+      }
+    }
+    throw new Error("Unclosed QML block");
+  };
+  const blockFor = (marker) => {
+    const at = qml.indexOf(marker);
+    assert.ok(at >= 0, `Missing ${marker}`);
+    return blockFrom(at);
+  };
+
+  // Bridge send worst case is 150s (120s upload + 30s text); QML must wait longer.
+  const timeoutBlock = blockFor("id: sendTimeout");
+  assert.match(timeoutBlock, /interval:\s*155\s*\*\s*1000/);
+
+  for (const id of ["chatsProcess", "sendProcess", "reactProcess", "newChatProcess"]) {
+    const idAt = qml.indexOf(`id: ${id}`);
+    assert.ok(idAt >= 0, `Missing process ${id}`);
+    const block = blockFrom(qml.lastIndexOf("Process {", idAt));
+    assert.match(block, /property int nextGen:\s*0/, `${id} needs nextGen`);
+    assert.match(block, /property int activeGen:\s*0/, `${id} needs activeGen`);
+    assert.match(block, /onStarted:\s*function/, `${id} must latch activeGen onStarted`);
+    assert.match(block, /activeGen !== panel\.\w+Generation/, `${id} onExited must ignore stale runs`);
+  }
+
+  assert.match(qml, /function focusInboxSearch\(/);
+  assert.match(qml, /function jumpToNextUnread\(/);
+  assert.match(qml, /onTextKey:\s*function \(text, modifiers\)/);
+  assert.match(qml, /M\.nextUnreadIndex\(/);
+});
+
 test("IMessage.qml safety audit: PlainText on every Text, neutralized tooltips, no shell commands", () => {
   const qml = fs.readFileSync(path.join(repoRoot, "IMessage.qml"), "utf8");
 

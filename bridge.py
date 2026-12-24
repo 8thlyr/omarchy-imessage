@@ -7,10 +7,8 @@ argv, or Qt Image URLs. All subcommands emit bounded JSON to stdout.
 """
 from __future__ import annotations
 
-import argparse
 import atexit
 import fcntl
-import hashlib
 import http.client
 import json
 import os
@@ -26,6 +24,7 @@ from pathlib import Path
 
 TYPE_CHECKING = False
 if TYPE_CHECKING:
+    import argparse
     from typing import Any, Callable, Iterator
 
 PLUGIN_ID = "8thlyr.imessage"
@@ -620,14 +619,31 @@ def format_handle(addr: str) -> str:
     return s
 
 
+# Per-process parsed-JSON cache keyed by path -> ((mtime_ns, size, ino), data).
+# bridge.py is a short-lived CLI; a command like `chats` reads seen/notified/prefs
+# and the contact caches, then update_json_locked re-reads the same files.
+_JSON_CACHE: dict[str, tuple[tuple[int, int, int], dict[str, Any]]] = {}
+
+
 def load_json_file(path: Path) -> dict[str, Any]:
-    if not path.is_file():
-        return {}
+    key = str(path)
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
+        st = os.stat(key)
+    except OSError:
+        return {}
+    sig = (st.st_mtime_ns, st.st_size, st.st_ino)
+    hit = _JSON_CACHE.get(key)
+    if hit is not None and hit[0] == sig:
+        return dict(hit[1])
+    try:
+        with open(key, encoding="utf-8") as fh:
+            data = json.load(fh)
     except Exception:
         return {}
+    if not isinstance(data, dict):
+        return {}
+    _JSON_CACHE[key] = (sig, data)
+    return dict(data)
 
 
 def save_json_atomic(path: Path, data: dict[str, Any], mode: int = 0o600) -> None:
@@ -636,6 +652,7 @@ def save_json_atomic(path: Path, data: dict[str, Any], mode: int = 0o600) -> Non
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     os.chmod(tmp, mode)
     tmp.replace(path)
+    _JSON_CACHE.pop(str(path), None)
 
 
 @contextmanager
@@ -867,18 +884,68 @@ def format_attachment_summary(atts: list[dict[str, Any]]) -> str:
 
 
 def safe_guid_hash(guid: str) -> str:
+    import hashlib
     return hashlib.sha256(guid.encode("utf-8")).hexdigest()[:24]
 
 
+_THUMB_EXTS = (".png", ".jpg", ".webp", ".gif", ".heic", ".heif", ".bmp", ".img")
+_THUMB_INDEX: dict[str, str] | None = None
+_THUMB_LOCK = threading.Lock()
+
+
+def _thumb_index() -> dict[str, str]:
+    """Map `thumb_<hash>` stems to the best cached file, scanning the dir once."""
+    global _THUMB_INDEX
+    idx = _THUMB_INDEX
+    if idx is not None:
+        return idx
+    with _THUMB_LOCK:
+        if _THUMB_INDEX is not None:
+            return _THUMB_INDEX
+        idx = {}
+        best_rank: dict[str, int] = {}
+        if ATTACHMENTS_DIR.is_dir():
+            try:
+                with os.scandir(ATTACHMENTS_DIR) as it:
+                    for de in it:
+                        name = de.name
+                        if not name.startswith("thumb_"):
+                            continue
+                        stem, dot, ext = name.rpartition(".")
+                        ext_dot = "." + ext
+                        if not dot or ext_dot not in _THUMB_EXTS:
+                            continue
+                        try:
+                            if not de.is_file() or de.stat().st_size <= 0:
+                                continue
+                        except OSError:
+                            continue
+                        rank = _THUMB_EXTS.index(ext_dot)
+                        prev = best_rank.get(stem)
+                        if prev is None or rank < prev:
+                            best_rank[stem] = rank
+                            idx[stem] = de.path
+            except OSError:
+                pass
+        _THUMB_INDEX = idx
+        return idx
+
+
+def _remember_thumb(path_str: str) -> None:
+    global _THUMB_INDEX
+    idx = _THUMB_INDEX
+    if idx is None:
+        return
+    name = os.path.basename(path_str)
+    stem, dot, _ext = name.rpartition(".")
+    if dot:
+        idx[stem] = path_str
+
+
 def find_cached_thumb(guid: str) -> str:
-    if not guid or not ATTACHMENTS_DIR.is_dir():
+    if not guid:
         return ""
-    prefix = f"thumb_{safe_guid_hash(guid)}"
-    for ext in (".png", ".jpg", ".webp", ".gif", ".heic", ".heif", ".bmp", ".img"):
-        candidate = ATTACHMENTS_DIR / f"{prefix}{ext}"
-        if candidate.is_file() and candidate.stat().st_size > 0:
-            return str(candidate)
-    return ""
+    return _thumb_index().get(f"thumb_{safe_guid_hash(guid)}", "")
 
 
 def ensure_thumb(
@@ -919,6 +986,7 @@ def ensure_thumb(
         tmp.write_bytes(raw)
         os.chmod(tmp, 0o600)
         tmp.replace(dest)
+        _remember_thumb(str(dest))
         return str(dest)
     except (BridgeError, Exception):
         return ""
@@ -962,6 +1030,9 @@ def prune_old_cache(
             total_bytes += size
     except Exception:
         pass
+    if directory == ATTACHMENTS_DIR:
+        global _THUMB_INDEX
+        _THUMB_INDEX = None
 
 
 def neutralize_markup(text: str) -> str:
@@ -1082,7 +1153,7 @@ def fetch_latest_incoming_detail(
             "thumbPath": thumb_path,
         }
     except (BridgeError, Exception):
-        return None
+        return {"_error": True}
 
 
 def cmd_chats(args: argparse.Namespace) -> None:
@@ -1204,11 +1275,14 @@ def cmd_chats(args: argparse.Namespace) -> None:
         if unread:
             unread_chats += 1
 
-        # Track desktop notification watermarks per chat
+        # Track desktop notification watermarks per chat. Chats that will not
+        # notify (own messages, muted, active chat, tapbacks, first-run baseline)
+        # advance immediately; alert candidates only advance after a notification
+        # is actually delivered (or the thread has nothing notifiable), so capped
+        # or failed alerts are retried on the next poll instead of being dropped.
         prev_notified = int(notified.get(guid) or 0)
         effective_notified = prev_notified if prev_notified > 0 else notify_baseline_ms
         if last_date > prev_notified:
-            notified_updates[guid] = last_date
             if (
                 not is_first_notify_run
                 and allow_notify
@@ -1226,6 +1300,8 @@ def cmd_chats(args: argparse.Namespace) -> None:
                     "sinceMs": effective_notified,
                     "isTapback": bool(last_assoc),
                 })
+            else:
+                notified_updates[guid] = last_date
 
         chats_out.append({
             "guid": guid,
@@ -1296,6 +1372,7 @@ def cmd_chats(args: argparse.Namespace) -> None:
             pass
 
     notified_sent = 0
+    confirmed_updates: dict[str, int] = {}
     if notify_candidates:
         # Keep total notification + thumbnail work strictly bounded well under
         # QML's 20s poll timeout; skip slow uncached thumb downloads rather than
@@ -1305,6 +1382,7 @@ def cmd_chats(args: argparse.Namespace) -> None:
             rem = notify_deadline - time.monotonic()
             if rem <= 0.35:
                 if cand.get("isTapback"):
+                    # Tapbacks are retried next poll rather than silently dropped.
                     continue
                 detail: dict[str, Any] | None = {
                     "senderName": "",
@@ -1322,7 +1400,12 @@ def cmd_chats(args: argparse.Namespace) -> None:
                     thumb_deadline=notify_deadline,
                 )
                 if detail is None:
-                    # Was a tapback on an older message, system message, or own message
+                    # Tapback on an older message, system message, or own message:
+                    # nothing to alert on, so advance the watermark now.
+                    confirmed_updates[cand["guid"]] = int(cand["lastDateMs"])
+                    continue
+                if detail.get("_error"):
+                    # Transient fetch failure: leave the watermark untouched to retry.
                     continue
             headline = cand["title"]
             if cand["isGroup"] and detail.get("senderName"):
@@ -1330,6 +1413,21 @@ def cmd_chats(args: argparse.Namespace) -> None:
             body = detail.get("text") or cand["lastText"] or "New message"
             if send_desktop_notification(cand["guid"], headline, body, detail.get("thumbPath") or ""):
                 notified_sent += 1
+                confirmed_updates[cand["guid"]] = int(cand["lastDateMs"])
+
+    if confirmed_updates:
+        try:
+            def _merge_confirmed(cur: dict[str, Any]) -> bool:
+                changed = False
+                for k, v in confirmed_updates.items():
+                    if v > int(cur.get(k) or 0):
+                        cur[k] = v
+                        changed = True
+                return changed
+
+            update_json_locked(NOTIFIED_FILE, _merge_confirmed)
+        except Exception:
+            pass
 
     emit({
         "ok": True,
@@ -2238,7 +2336,16 @@ def import_vcard_file(vcf_path: Path, push_to_server: bool = False) -> dict[str,
         for em in rec["emails"]:
             handle_map[em] = name
 
-    save_json_atomic(IMPORTED_CONTACTS_FILE, handle_map)
+    # Merge into prior imports instead of wiping them; newer vCards win on duplicates.
+    def _merge_imported(cur: dict[str, Any]) -> bool:
+        changed = False
+        for k, v in handle_map.items():
+            if cur.get(k) != v:
+                cur[k] = v
+                changed = True
+        return changed
+
+    update_json_locked(IMPORTED_CONTACTS_FILE, _merge_imported)
     CONTACTS_CACHE_FILE.unlink(missing_ok=True)
 
     pushed = False
@@ -2517,7 +2624,149 @@ def cmd_set_muted(args: argparse.Namespace) -> None:
     emit({"ok": True, "muted": val})
 
 
-def main(argv: list[str] | None = None) -> None:
+class _Args:
+    """Tiny Namespace stand-in so normal CLI calls skip importing argparse."""
+
+    def __init__(self, **kw: Any) -> None:
+        self.__dict__.update(kw)
+
+
+_CLI_SPECS: dict[str, dict[str, Any]] = {
+    "chats": {
+        "func": "cmd_chats", "positionals": [],
+        "options": {"--limit": ("int", 10), "--notify": ("flag", False), "--active-chat": ("str", "")},
+    },
+    "messages": {
+        "func": "cmd_messages", "positionals": ["chat_guid"],
+        "options": {"--limit": ("int", 30)},
+    },
+    "fetch-thumbs": {
+        "func": "cmd_fetch_thumbs", "positionals": ["guids"], "nargs": "*", "options": {},
+    },
+    "send": {
+        "func": "cmd_send", "positionals": ["chat_guid"],
+        "options": {"--text": ("str", ""), "--file": ("str", ""), "--reply-to": ("str", ""), "--reply-part": ("int", 0)},
+    },
+    "react": {
+        "func": "cmd_react", "positionals": ["chat_guid", "message_guid", "reaction"],
+        "options": {"--remove": ("flag", False), "--part-index": ("int", 0)},
+    },
+    "new-chat": {
+        "func": "cmd_new_chat", "positionals": [],
+        "options": {"--to": ("str", None), "--text": ("str", ""), "--file": ("str", ""), "--service": ("str", "iMessage")},
+        "required": ["--to"],
+    },
+    "contacts": {"func": "cmd_contacts", "positionals": [], "options": {}},
+    "import-vcard": {
+        "func": "cmd_import_vcard", "positionals": ["vcf_file"],
+        "options": {"--push-to-server": ("flag", False)},
+    },
+    "pick-vcard": {
+        "func": "cmd_pick_vcard", "positionals": [],
+        "options": {"--push-to-server": ("flag", False)},
+    },
+    "check": {"func": "cmd_check", "positionals": [], "options": {"--json": ("flag", False)}},
+    "open-attachment": {
+        "func": "cmd_open_attachment", "positionals": ["att_guid"],
+        "options": {"--name": ("str", "attachment")},
+    },
+    "pick-file": {"func": "cmd_pick_file", "positionals": [], "options": {}},
+    "paste-clipboard": {"func": "cmd_paste_clipboard", "positionals": [], "options": {}},
+    "set-alias": {"func": "cmd_set_alias", "positionals": ["handle", "name"], "options": {}},
+    "set-muted": {"func": "cmd_set_muted", "positionals": ["state"], "options": {}},
+}
+
+
+def _parse_args_fast(argv: list[str]) -> Any:
+    """Parse the common, valid CLI forms without paying argparse's ~30ms build cost.
+
+    Anything unusual (--help, unknown flags, bad types, wrong arity) returns None
+    so main() falls back to argparse and keeps its exact usage/error behavior.
+    """
+    if not argv:
+        return None
+    spec = _CLI_SPECS.get(argv[0])
+    if spec is None:
+        return None
+    ns = _Args(cmd=argv[0])
+    opts = spec["options"]
+    for name, (_kind, default) in opts.items():
+        setattr(ns, name[2:].replace("-", "_"), default)
+
+    pos: list[str] = []
+    i = 1
+    while i < len(argv):
+        tok = argv[i]
+        if tok == "--":
+            pos.extend(argv[i + 1:])
+            break
+        if tok in ("-h", "--help"):
+            return None
+        if tok.startswith("--"):
+            if "=" in tok:
+                name, raw = tok.split("=", 1)
+                if name not in opts:
+                    return None
+                kind = opts[name][0]
+                if kind == "flag":
+                    return None
+                if kind == "int":
+                    try:
+                        val: Any = int(raw)
+                    except ValueError:
+                        return None
+                else:
+                    val = raw
+            else:
+                if tok not in opts:
+                    return None
+                kind = opts[tok][0]
+                name = tok
+                if kind == "flag":
+                    val = True
+                else:
+                    i += 1
+                    if i >= len(argv):
+                        return None
+                    raw = argv[i]
+                    if kind == "int":
+                        try:
+                            val = int(raw)
+                        except ValueError:
+                            return None
+                    else:
+                        # Match argparse: a dash-prefixed value is an option, not a value.
+                        if raw.startswith("-") and raw != "-":
+                            return None
+                        val = raw
+            setattr(ns, name[2:].replace("-", "_"), val)
+            i += 1
+        elif tok.startswith("-") and tok != "-":
+            return None
+        else:
+            pos.append(tok)
+            i += 1
+
+    for name in spec.get("required", ()):
+        if getattr(ns, name[2:].replace("-", "_"), None) is None:
+            return None
+    pos_names = spec["positionals"]
+    if spec.get("nargs") == "*":
+        if len(pos_names) != 1:
+            return None
+        setattr(ns, pos_names[0], pos)
+    else:
+        if len(pos) != len(pos_names):
+            return None
+        for name, val in zip(pos_names, pos):
+            setattr(ns, name, val)
+    ns.func = globals()[spec["func"]]
+    return ns
+
+
+def _build_argparse_parser() -> Any:
+    import argparse
+
     parser = argparse.ArgumentParser(prog="bridge.py")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
@@ -2594,8 +2843,14 @@ def main(argv: list[str] | None = None) -> None:
     p_mute = sub.add_parser("set-muted")
     p_mute.add_argument("state")
     p_mute.set_defaults(func=cmd_set_muted)
+    return parser
 
-    args = parser.parse_args(argv)
+
+def main(argv: list[str] | None = None) -> None:
+    args_in = list(sys.argv[1:] if argv is None else argv)
+    args = _parse_args_fast(args_in)
+    if args is None:
+        args = _build_argparse_parser().parse_args(args_in)
     try:
         args.func(args)
     except BridgeError as err:

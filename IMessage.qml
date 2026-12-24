@@ -98,8 +98,13 @@ Panel {
 
   property bool fetchingChats: false
   property bool fetchingMessages: false
+  property int chatsGeneration: 0
   property int messagesGeneration: 0
   property int thumbsGeneration: 0
+  property int sendGeneration: 0
+  property int reactGeneration: 0
+  property int newChatGeneration: 0
+  property int composeSession: 0
   property bool sending: false
   property bool reacting: false
   property bool openingAttachment: false
@@ -246,6 +251,8 @@ Panel {
       return;
     panel.fetchingChats = true;
     panel.updateNowMs(false);
+    panel.chatsGeneration++;
+    chatsProcess.nextGen = panel.chatsGeneration;
     chatsTimeout.restart();
     var args = ["python3", panel.bridgePath, "chats", "--limit", String(panel.chatLimit)];
     if (panel.notificationsAllowed && !panel.muted)
@@ -434,6 +441,8 @@ Panel {
 
     panel.reacting = true;
     panel._activeReact = pendingItem;
+    panel.reactGeneration++;
+    reactProcess.nextGen = panel.reactGeneration;
     reactTimeout.restart();
     var args = [
       "python3",
@@ -528,6 +537,38 @@ Panel {
         inboxFilterField.forceActiveFocus();
       });
     }
+  }
+
+  // Ctrl+K (or /): open and focus the inbox search field from anywhere in the inbox.
+  function focusInboxSearch() {
+    if (panel.composeMode || panel.activeChat)
+      return;
+    if (!panel.inboxSearchOpen) {
+      panel.inboxSearchOpen = true;
+      panel.cursorActive = true;
+      panel.cursor = 0;
+    }
+    Qt.callLater(function () {
+      inboxFilterField.forceActiveFocus();
+    });
+  }
+
+  // Alt+U / Ctrl+U: jump to the next unread thread in the current inbox view.
+  function jumpToNextUnread() {
+    if (panel.composeMode || panel.activeChat)
+      return;
+    var list = panel.filteredChats;
+    if (!list || list.length === 0)
+      return;
+    var start = 0;
+    if (panel.cursorActive && panel.cursor >= 0 && panel.cursor < list.length)
+      start = panel.cursor + 1;
+    var foundIdx = M.nextUnreadIndex(list, start);
+    if (foundIdx < 0)
+      return;
+    panel.cursor = foundIdx;
+    panel.cursorActive = true;
+    panel.openChat(list[foundIdx]);
   }
 
   // --- thread fetching & navigation ----------------------------------------
@@ -636,6 +677,7 @@ Panel {
     panel.thumbFailed = ({});
     panel.activeChat = null;
     panel.composeMode = true;
+    panel.composeSession++;
     panel.composeService = "iMessage";
     panel.composeSuggestionIndex = 0;
     panel.renaming = false;
@@ -689,6 +731,9 @@ Panel {
     panel.sending = true;
     panel.errorText = "";
     panel.noticeText = "";
+    panel.newChatGeneration++;
+    newChatProcess.nextGen = panel.newChatGeneration;
+    newChatProcess.composeSession = panel.composeSession;
     sendTimeout.restart();
     newChatProcess.command = [
       "python3",
@@ -705,6 +750,7 @@ Panel {
   function backToInbox() {
     panel.activeChat = null;
     panel.composeMode = false;
+    panel.composeSession++;
     panel.renaming = false;
     panel.reactingMessageGuid = "";
     panel.replyingTo = null;
@@ -964,6 +1010,8 @@ Panel {
     panel.sending = true;
     panel.errorText = "";
     panel.noticeText = "";
+    panel.sendGeneration++;
+    sendProcess.nextGen = panel.sendGeneration;
     sendTimeout.restart();
     var sendArgs = [
       "python3",
@@ -1171,6 +1219,7 @@ Panel {
     }
     panel.messagesGeneration++;
     panel.thumbsGeneration++;
+    panel.chatsGeneration++;
     chatsProcess.running = false;
     messagesProcess.running = false;
     thumbsProcess.running = false;
@@ -1436,6 +1485,7 @@ Panel {
       if (!panel.fetchingChats)
         return;
       panel.fetchingChats = false;
+      panel.chatsGeneration++;
       chatsProcess.running = false;
       panel.errorText = strings.t("error.timeout");
     }
@@ -1456,11 +1506,13 @@ Panel {
 
   Timer {
     id: sendTimeout
-    interval: 125 * 1000
+    interval: 155 * 1000
     onTriggered: {
       if (!panel.sending)
         return;
       panel.sending = false;
+      panel.sendGeneration++;
+      panel.newChatGeneration++;
       sendProcess.running = false;
       newChatProcess.running = false;
       var active = panel._activeSend;
@@ -1487,6 +1539,7 @@ Panel {
       if (!panel.reacting)
         return;
       panel.reacting = false;
+      panel.reactGeneration++;
       reactProcess.running = false;
       var active = panel._activeReact;
       panel._activeReact = null;
@@ -1500,9 +1553,16 @@ Panel {
 
   Process {
     id: chatsProcess
+    property int nextGen: 0
+    property int activeGen: 0
     stdout: StdioCollector { id: chatsOut; waitForEnd: true }
     stderr: StdioCollector { waitForEnd: true }
+    onStarted: function () {
+      chatsProcess.activeGen = chatsProcess.nextGen;
+    }
     onExited: function (exitCode) {
+      if (chatsProcess.activeGen !== panel.chatsGeneration)
+        return;
       if (!panel.fetchingChats)
         return;
       if (chatsOut.text && chatsOut.text.trim() !== "") {
@@ -1567,13 +1627,21 @@ Panel {
 
   Process {
     id: sendProcess
+    property int nextGen: 0
+    property int activeGen: 0
     stdout: StdioCollector { id: sendOut; waitForEnd: true }
     stderr: StdioCollector { waitForEnd: true }
+    onStarted: function () {
+      sendProcess.activeGen = sendProcess.nextGen;
+    }
     onExited: function (exitCode) {
+      if (sendProcess.activeGen !== panel.sendGeneration)
+        return;
       panel.sending = false;
       sendTimeout.stop();
       var active = panel._activeSend;
       panel._activeSend = null;
+      var stillInChat = !active || (panel.activeChat !== null && panel.activeChat.guid === active.chatGuid);
       var ok = false;
       var errCode = "send";
       var errDetail = "";
@@ -1599,13 +1667,15 @@ Panel {
           panel.confirmPending(active.localId, guids, dateMs);
         panel.errorText = "";
         panel.chatsFetchedAt = 0;
-        panel.refreshMessages(true);
-        panel._postSendAttempts = 0;
-        postSendRefreshTimer.interval = 1500;
-        postSendRefreshTimer.restart();
-        Qt.callLater(function () {
-          composerField.forceActiveFocus();
-        });
+        if (stillInChat) {
+          panel.refreshMessages(true);
+          panel._postSendAttempts = 0;
+          postSendRefreshTimer.interval = 1500;
+          postSendRefreshTimer.restart();
+          Qt.callLater(function () {
+            composerField.forceActiveFocus();
+          });
+        }
       } else {
         if (active) {
           panel.removePending(active.localId);
@@ -1625,13 +1695,21 @@ Panel {
 
   Process {
     id: reactProcess
+    property int nextGen: 0
+    property int activeGen: 0
     stdout: StdioCollector { id: reactOut; waitForEnd: true }
     stderr: StdioCollector { waitForEnd: true }
+    onStarted: function () {
+      reactProcess.activeGen = reactProcess.nextGen;
+    }
     onExited: function (exitCode) {
+      if (reactProcess.activeGen !== panel.reactGeneration)
+        return;
       panel.reacting = false;
       reactTimeout.stop();
       var active = panel._activeReact;
       panel._activeReact = null;
+      var stillInChat = !active || (panel.activeChat !== null && panel.activeChat.guid === active.chatGuid);
       var ok = false;
       var errCode = "react";
       var errDetail = "";
@@ -1652,10 +1730,12 @@ Panel {
           panel.confirmPendingReaction(active.localId);
         panel.errorText = "";
         panel.chatsFetchedAt = 0;
-        panel.refreshMessages(false);
-        panel._postSendAttempts = 0;
-        postSendRefreshTimer.interval = 1500;
-        postSendRefreshTimer.restart();
+        if (stillInChat) {
+          panel.refreshMessages(false);
+          panel._postSendAttempts = 0;
+          postSendRefreshTimer.interval = 1500;
+          postSendRefreshTimer.restart();
+        }
       } else {
         if (active)
           panel.removePendingReaction(active.localId);
@@ -1702,9 +1782,17 @@ Panel {
 
   Process {
     id: newChatProcess
+    property int nextGen: 0
+    property int activeGen: 0
+    property int composeSession: 0
     stdout: StdioCollector { id: newChatOut; waitForEnd: true }
     stderr: StdioCollector { waitForEnd: true }
+    onStarted: function () {
+      newChatProcess.activeGen = newChatProcess.nextGen;
+    }
     onExited: function (exitCode) {
+      if (newChatProcess.activeGen !== panel.newChatGeneration)
+        return;
       panel.sending = false;
       sendTimeout.stop();
       var parsed = null;
@@ -1713,15 +1801,22 @@ Panel {
       } catch (_e) {
         parsed = null;
       }
+      // If the user backed out of compose (or started a new compose) while the
+      // send was in flight, don't yank them back into the sent thread.
+      var stillComposing = panel.composeMode && panel.composeSession === newChatProcess.composeSession;
       if (exitCode === 0 && parsed && parsed.ok && parsed.chat && parsed.chat.guid) {
-        composeToField.text = "";
-        composeMsgField.text = "";
-        panel.stagedFile = null;
-        panel.composeMode = false;
         panel.errorText = "";
         panel.chatsFetchedAt = 0;
-        panel.refreshChats(true);
-        panel.openChat(parsed.chat);
+        if (stillComposing) {
+          composeToField.text = "";
+          composeMsgField.text = "";
+          panel.stagedFile = null;
+          panel.composeMode = false;
+          panel.refreshChats(true);
+          panel.openChat(parsed.chat);
+        } else {
+          panel.refreshChats(true);
+        }
       } else {
         var code = parsed && parsed.error ? parsed.error : "newChat";
         var detail = parsed && parsed.detail ? String(parsed.detail) : "";
@@ -1951,15 +2046,27 @@ Panel {
         if (!panel.composeMode && !panel.activeChat && panel.cursorActive && panel.cursor >= 0 && panel.cursor < panel.filteredChats.length)
           panel.openChat(panel.filteredChats[panel.cursor]);
       }
-      onTextKey: function (text) {
-        if (text === "/" && !panel.composeMode && !panel.activeChat) {
-          if (!panel.inboxSearchOpen)
-            panel.toggleInboxSearch();
-          else
-            inboxFilterField.forceActiveFocus();
-        } else if (text === "n" && !panel.composeMode && !panel.activeChat) {
+      onTextKey: function (text, modifiers) {
+        var mods = Number(modifiers) || 0;
+        var raw = String(text || "");
+        var key = raw.toLowerCase();
+        var ctrl = (mods & Qt.ControlModifier) !== 0;
+        var alt = (mods & Qt.AltModifier) !== 0;
+        if (!panel.composeMode && !panel.activeChat) {
+          // "/" or Ctrl+K: focus inbox search (Ctrl+K arrives as "\u000b" on some toolkits).
+          if (key === "/" || (ctrl && (key === "k" || raw === "\u000b"))) {
+            panel.focusInboxSearch();
+            return;
+          }
+          // Alt+U or Ctrl+U: jump to the next unread thread.
+          if ((alt || ctrl) && (key === "u" || raw === "\u0015")) {
+            panel.jumpToNextUnread();
+            return;
+          }
+        }
+        if (key === "n" && !panel.composeMode && !panel.activeChat) {
           panel.startCompose();
-        } else if (text === "r") {
+        } else if (key === "r" && !ctrl && !alt) {
           if (panel.activeChat) {
             panel.thumbFailed = ({});
             panel.refreshMessages(false);

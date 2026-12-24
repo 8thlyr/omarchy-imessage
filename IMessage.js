@@ -428,6 +428,25 @@ function filterChats(chats, query) {
   return out;
 }
 
+// Index of the next unread chat at or after startIndex, wrapping around.
+// Returns -1 when no chat in the list is unread.
+function nextUnreadIndex(chats, startIndex) {
+  var list = Array.isArray(chats) ? chats : [];
+  var n = list.length;
+  if (n === 0)
+    return -1;
+  var start = Math.floor(Number(startIndex) || 0);
+  if (start < 0 || start >= n)
+    start = 0;
+  for (var step = 0; step < n; step++) {
+    var idx = (start + step) % n;
+    var c = list[idx];
+    if (c && c.unread === true)
+      return idx;
+  }
+  return -1;
+}
+
 function applyPendingReactions(messages, pendingReactions, chatGuid, nowMs, youLabel) {
   var base = Array.isArray(messages) ? messages : [];
   var list = Array.isArray(pendingReactions) ? pendingReactions : [];
