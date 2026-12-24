@@ -619,6 +619,21 @@ Panel {
   }
 
   function startCompose() {
+    postSendRefreshTimer.stop();
+    messagesTimeout.stop();
+    thumbFlushTimer.stop();
+    panel.messagesGeneration++;
+    panel.thumbsGeneration++;
+    if (messagesProcess.running)
+      messagesProcess.running = false;
+    if (thumbsProcess.running)
+      thumbsProcess.running = false;
+    panel.fetchingMessages = false;
+    panel._thumbsChatGuid = "";
+    panel._thumbsInFlight = ({});
+    panel._pendingThumbUpdates = ({});
+    panel._pendingThumbFailed = ({});
+    panel.thumbFailed = ({});
     panel.activeChat = null;
     panel.composeMode = true;
     panel.composeService = "iMessage";
@@ -729,8 +744,8 @@ Panel {
     panel.fetchingMessages = true;
     panel._pendingScrollBottom = !!scrollAfter;
     panel.messagesGeneration++;
-    messagesProcess.requestGen = panel.messagesGeneration;
-    messagesProcess.requestChatGuid = panel.activeChat.guid;
+    messagesProcess.nextGen = panel.messagesGeneration;
+    messagesProcess.nextChatGuid = panel.activeChat.guid;
     messagesTimeout.restart();
     messagesProcess.command = [
       "python3",
@@ -835,7 +850,7 @@ Panel {
     for (var j = 0; j < missing.length; j++)
       nextInFlight[missing[j]] = true;
     panel.thumbsGeneration++;
-    thumbsProcess.requestGen = panel.thumbsGeneration;
+    thumbsProcess.nextGen = panel.thumbsGeneration;
     panel._thumbsChatGuid = chatGuid;
     panel._thumbsInFlight = nextInFlight;
     thumbsProcess.command = ["python3", panel.bridgePath, "fetch-thumbs"].concat(missing);
@@ -1433,6 +1448,7 @@ Panel {
       if (!panel.fetchingMessages)
         return;
       panel.fetchingMessages = false;
+      panel.messagesGeneration++;
       messagesProcess.running = false;
       panel.errorText = strings.t("error.timeout");
     }
@@ -1501,17 +1517,23 @@ Panel {
 
   Process {
     id: messagesProcess
-    property int requestGen: 0
-    property string requestChatGuid: ""
+    property int nextGen: 0
+    property string nextChatGuid: ""
+    property int activeGen: 0
+    property string activeChatGuid: ""
     stdout: StdioCollector { id: messagesOut; waitForEnd: true }
     stderr: StdioCollector { waitForEnd: true }
+    onStarted: function () {
+      messagesProcess.activeGen = messagesProcess.nextGen;
+      messagesProcess.activeChatGuid = messagesProcess.nextChatGuid;
+    }
     onExited: function (exitCode) {
-      if (messagesProcess.requestGen !== panel.messagesGeneration)
+      if (messagesProcess.activeGen !== panel.messagesGeneration)
         return;
       if (!panel.fetchingMessages)
         return;
       if (messagesOut.text && messagesOut.text.trim() !== "") {
-        panel.applyMessagesPayload(messagesOut.text, messagesProcess.requestChatGuid, messagesProcess.requestGen);
+        panel.applyMessagesPayload(messagesOut.text, messagesProcess.activeChatGuid, messagesProcess.activeGen);
       } else {
         panel.fetchingMessages = false;
         messagesTimeout.stop();
@@ -1522,15 +1544,21 @@ Panel {
 
   Process {
     id: thumbsProcess
-    property int requestGen: 0
+    property int nextGen: 0
+    property int activeGen: 0
     stdout: SplitParser {
       onRead: function (line) {
+        if (thumbsProcess.activeGen !== panel.thumbsGeneration)
+          return;
         panel.handleThumbLine(line);
       }
     }
     stderr: StdioCollector { waitForEnd: true }
+    onStarted: function () {
+      thumbsProcess.activeGen = thumbsProcess.nextGen;
+    }
     onExited: function () {
-      if (thumbsProcess.requestGen !== panel.thumbsGeneration)
+      if (thumbsProcess.activeGen !== panel.thumbsGeneration)
         return;
       panel.flushThumbUpdates();
       panel._thumbsInFlight = ({});
