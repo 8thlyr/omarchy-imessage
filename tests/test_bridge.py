@@ -333,6 +333,119 @@ class BridgeTest(unittest.TestCase):
         dl_reqs2 = [r for r in self.mock.requests if "/download" in r["path"]]
         self.assertEqual(len(dl_reqs2), 0)
 
+    def test_group_action_photo_card_filtered_from_messages_and_previews(self) -> None:
+        group_action_attachment = {
+            "guid": "att-group-photo-action",
+            "transferName": "GroupPhotoImage",
+            "mimeType": None,
+            "uti": None,
+            "totalBytes": 594100,
+        }
+        group_action_row = {
+            "guid": "m-group-photo-action",
+            "text": "",
+            "isFromMe": False,
+            "dateCreated": 1797300004000,
+            "itemType": 3,
+            "groupActionType": 1,
+            "isSystemMessage": False,
+            "associatedMessageType": None,
+            "associatedMessageGuid": None,
+            "handle": {"address": "+18475550101"},
+            "attachments": [group_action_attachment],
+        }
+        same_name_user_file = {
+            "guid": "m-user-group-photo-file",
+            "text": "",
+            "isFromMe": False,
+            "dateCreated": 1797300001000,
+            "itemType": 0,
+            "groupActionType": 0,
+            "isSystemMessage": False,
+            "associatedMessageType": None,
+            "associatedMessageGuid": None,
+            "handle": {"address": "+18475550101"},
+            "attachments": [{
+                "guid": "att-user-group-photo-file",
+                "transferName": "GroupPhotoImage",
+                "mimeType": None,
+                "uti": None,
+                "totalBytes": 4096,
+            }],
+        }
+        self.mock.messages_data = [
+            group_action_row,
+            {
+                "guid": "m-adjacent-text",
+                "text": "Dinner at 7?",
+                "isFromMe": False,
+                "dateCreated": 1797300003000,
+                "itemType": 0,
+                "groupActionType": 0,
+                "associatedMessageType": None,
+                "associatedMessageGuid": None,
+                "handle": {"address": "+18475550101"},
+                "attachments": [],
+            },
+            {
+                "guid": "m-real-photo",
+                "text": "\ufffcLook at this",
+                "isFromMe": False,
+                "dateCreated": 1797300002000,
+                "itemType": 0,
+                "groupActionType": 0,
+                "associatedMessageType": None,
+                "associatedMessageGuid": None,
+                "handle": {"address": "+18475550101"},
+                "attachments": [{
+                    "guid": "att-real-photo",
+                    "mimeType": "image/png",
+                    "transferName": "IMG_2048.png",
+                    "uti": "public.png",
+                    "totalBytes": len(TINY_PNG),
+                }],
+            },
+            same_name_user_file,
+        ]
+
+        rc, out, _ = self.run_bridge("messages", "iMessage;+;chat999", "--limit", "20")
+        self.assertEqual(rc, 0)
+        msgs = out["messages"]
+        self.assertEqual(
+            [m["guid"] for m in msgs],
+            ["m-user-group-photo-file", "m-real-photo", "m-adjacent-text"],
+        )
+        self.assertNotIn("att-group-photo-action", [a["guid"] for m in msgs for a in m["attachments"]])
+
+        # An ordinary user file that happens to share the group action's name is not filtered.
+        self.assertEqual(len(msgs[0]["attachments"]), 1)
+        self.assertEqual(msgs[0]["attachments"][0]["name"], "GroupPhotoImage")
+        self.assertEqual(msgs[0]["attachments"][0]["kind"], "file")
+        self.assertFalse(msgs[0]["attachments"][0]["isImage"])
+
+        # Ordinary photos and adjacent text remain intact.
+        self.assertEqual(msgs[1]["text"], "Look at this")
+        self.assertEqual(len(msgs[1]["attachments"]), 1)
+        self.assertEqual(msgs[1]["attachments"][0]["guid"], "att-real-photo")
+        self.assertEqual(msgs[1]["attachments"][0]["name"], "IMG_2048.png")
+        self.assertEqual(msgs[1]["attachments"][0]["kind"], "image")
+        self.assertTrue(msgs[1]["attachments"][0]["isImage"])
+        self.assertEqual(msgs[2]["text"], "Dinner at 7?")
+        self.assertEqual(msgs[2]["attachments"], [])
+
+        # Chat-list previews apply the same filter and keep legitimate same-named files.
+        self.mock.chats_data[2]["lastMessage"] = group_action_row
+        rc2, chats_action, _ = self.run_bridge("chats", "--limit", "10")
+        self.assertEqual(rc2, 0)
+        group_chat = next(c for c in chats_action["chats"] if c["guid"] == "iMessage;+;chat999")
+        self.assertEqual(group_chat["lastText"], "")
+
+        self.mock.chats_data[2]["lastMessage"] = same_name_user_file
+        rc3, chats_user_file, _ = self.run_bridge("chats", "--limit", "10")
+        self.assertEqual(rc3, 0)
+        group_chat_file = next(c for c in chats_user_file["chats"] if c["guid"] == "iMessage;+;chat999")
+        self.assertEqual(group_chat_file["lastText"], "[GroupPhotoImage]")
+
     def test_send_text_and_attachment_multipart(self) -> None:
         img = Path(self.tmp.name) / "upload test.png"
         img.write_bytes(TINY_PNG)

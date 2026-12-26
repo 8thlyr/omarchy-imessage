@@ -855,6 +855,39 @@ def is_plugin_payload(att: dict[str, Any]) -> bool:
     return tname.endswith(".pluginpayloadattachment") or (not mime and ".pluginpayload" in tname)
 
 
+def is_group_photo_action(row: dict[str, Any]) -> bool:
+    try:
+        return int(row.get("itemType") or 0) == 3 and int(row.get("groupActionType") or 0) == 1
+    except (TypeError, ValueError):
+        return False
+
+
+def is_visible_attachment(att: dict[str, Any], row: dict[str, Any]) -> bool:
+    if is_plugin_payload(att):
+        return False
+    if is_group_photo_action(row):
+        name = str(att.get("transferName") or "").strip()
+        mime = str(att.get("mimeType") or "").strip()
+        uti = str(att.get("uti") or "").strip()
+        if name == "GroupPhotoImage" and not mime and not uti:
+            return False
+    return True
+
+
+def visible_attachments(row: dict[str, Any]) -> list[dict[str, Any]]:
+    return [
+        a for a in (row.get("attachments") or [])
+        if isinstance(a, dict) and is_visible_attachment(a, row)
+    ]
+
+
+def is_hidden_group_photo_action(row: dict[str, Any]) -> bool:
+    if not is_group_photo_action(row):
+        return False
+    atts = [a for a in (row.get("attachments") or []) if isinstance(a, dict)]
+    return bool(atts) and not visible_attachments(row)
+
+
 def is_image_attachment(att: dict[str, Any]) -> bool:
     if is_plugin_payload(att):
         return False
@@ -1120,10 +1153,9 @@ def fetch_latest_incoming_detail(
         sender_addr = str(handle_obj.get("address") or "").strip()
         sender_name = resolve_name(sender_addr, contacts) if sender_addr else ""
         text = clean_text(row.get("text"))
-        raw_atts = [
-            a for a in (row.get("attachments") or [])
-            if isinstance(a, dict) and not is_plugin_payload(a)
-        ]
+        raw_atts = visible_attachments(row)
+        if is_hidden_group_photo_action(row) and not text:
+            return None
         thumb_path = ""
         for att in raw_atts:
             if is_image_attachment(att):
@@ -1253,10 +1285,7 @@ def cmd_chats(args: argparse.Namespace) -> None:
         parsed_last_assoc = parse_tapback_type(last_assoc) if last_assoc else None
         is_removed_tapback = bool(parsed_last_assoc and parsed_last_assoc[1])
         last_text = clean_text(last.get("text"))
-        last_atts = [
-            a for a in (last.get("attachments") or [])
-            if isinstance(a, dict) and not is_plugin_payload(a)
-        ]
+        last_atts = visible_attachments(last)
         if not last_text and last_atts:
             last_text = format_attachment_summary(last_atts)
 
@@ -1565,10 +1594,9 @@ def cmd_messages(args: argparse.Namespace) -> None:
         p_addr = str(p_handle.get("address") or "").strip()
         p_sender = "You" if p_from_me else (resolve_name(p_addr, contacts) if p_addr else "Someone")
         p_text = clean_text(parent.get("text"))
-        p_atts = [
-            a for a in (parent.get("attachments") or [])
-            if isinstance(a, dict) and not is_plugin_payload(a)
-        ]
+        p_atts = visible_attachments(parent)
+        if is_hidden_group_photo_action(parent) and not p_text:
+            return None
         if not p_text and p_atts:
             p_text = format_attachment_summary(p_atts)
         if not p_text:
@@ -1587,6 +1615,8 @@ def cmd_messages(args: argparse.Namespace) -> None:
     for idx, row in enumerate(normal_rows):
         guid = str(row.get("guid") or f"msg-{idx}")
         text = clean_text(row.get("text"))
+        if is_hidden_group_photo_action(row) and not text:
+            continue
         is_from_me = bool(row.get("isFromMe"))
         date_ms = int(row.get("dateCreated") or 0)
         date_delivered_ms = int(row.get("dateDelivered") or 0)
@@ -1600,10 +1630,7 @@ def cmd_messages(args: argparse.Namespace) -> None:
         reply_to = _build_reply_preview(orig_guid) if orig_guid else None
 
         atts_out: list[dict[str, Any]] = []
-        raw_atts = [
-            a for a in (row.get("attachments") or [])
-            if isinstance(a, dict) and not is_plugin_payload(a)
-        ]
+        raw_atts = visible_attachments(row)
         for att in raw_atts[:6]:
             att_guid = str(att.get("guid") or "").strip()
             if not att_guid:
