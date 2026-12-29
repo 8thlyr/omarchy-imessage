@@ -229,6 +229,8 @@ Panel {
   }
 
   function showNotice(text) {
+    if (!panel.opened)
+      return;
     panel.noticeText = String(text || "");
     if (panel.noticeText !== "")
       noticeTimer.restart();
@@ -573,10 +575,14 @@ Panel {
 
   // --- thread fetching & navigation ----------------------------------------
 
-  function openChat(chat) {
-    if (!chat || !chat.guid)
-      return;
-    // Cancel any stale in-flight fetches from a previously viewed chat
+  // Invalidate callbacks before stopping the readers. Inbox notifications and
+  // user-initiated writes have their own lifetimes, independent of the popup.
+  function stopThreadWork() {
+    noticeTimer.stop();
+    highlightTimer.stop();
+    panel.noticeText = "";
+    panel.highlightedMessageGuid = "";
+    panel.reactingMessageGuid = "";
     postSendRefreshTimer.stop();
     messagesTimeout.stop();
     thumbFlushTimer.stop();
@@ -592,15 +598,17 @@ Panel {
     panel._pendingThumbUpdates = ({});
     panel._pendingThumbFailed = ({});
     panel.thumbFailed = ({});
+  }
 
+  function openChat(chat) {
+    if (!chat || !chat.guid)
+      return;
+    panel.stopThreadWork();
     panel.composeMode = false;
     panel.activeChat = chat;
     panel.renaming = false;
-    panel.reactingMessageGuid = "";
     panel.replyingTo = null;
-    panel.highlightedMessageGuid = "";
     panel.errorText = "";
-    panel.noticeText = "";
     panel.stagedFile = null;
     composerField.text = "";
 
@@ -660,31 +668,15 @@ Panel {
   }
 
   function startCompose() {
-    postSendRefreshTimer.stop();
-    messagesTimeout.stop();
-    thumbFlushTimer.stop();
-    panel.messagesGeneration++;
-    panel.thumbsGeneration++;
-    if (messagesProcess.running)
-      messagesProcess.running = false;
-    if (thumbsProcess.running)
-      thumbsProcess.running = false;
-    panel.fetchingMessages = false;
-    panel._thumbsChatGuid = "";
-    panel._thumbsInFlight = ({});
-    panel._pendingThumbUpdates = ({});
-    panel._pendingThumbFailed = ({});
-    panel.thumbFailed = ({});
+    panel.stopThreadWork();
     panel.activeChat = null;
     panel.composeMode = true;
     panel.composeSession++;
     panel.composeService = "iMessage";
     panel.composeSuggestionIndex = 0;
     panel.renaming = false;
-    panel.reactingMessageGuid = "";
     panel.replyingTo = null;
     panel.errorText = "";
-    panel.noticeText = "";
     panel.stagedFile = null;
     composeToField.text = "";
     composeMsgField.text = "";
@@ -748,29 +740,14 @@ Panel {
   }
 
   function backToInbox() {
+    panel.stopThreadWork();
     panel.activeChat = null;
     panel.composeMode = false;
     panel.composeSession++;
     panel.renaming = false;
-    panel.reactingMessageGuid = "";
     panel.replyingTo = null;
-    panel.highlightedMessageGuid = "";
     panel.stagedFile = null;
     panel.errorText = "";
-    panel.noticeText = "";
-    postSendRefreshTimer.stop();
-    messagesTimeout.stop();
-    thumbFlushTimer.stop();
-    panel.messagesGeneration++;
-    panel.thumbsGeneration++;
-    messagesProcess.running = false;
-    thumbsProcess.running = false;
-    panel.fetchingMessages = false;
-    panel._thumbsChatGuid = "";
-    panel._thumbsInFlight = ({});
-    panel._pendingThumbUpdates = ({});
-    panel._pendingThumbFailed = ({});
-    panel.thumbFailed = ({});
     panel.refreshChats(true);
     Qt.callLater(function () {
       if (panel.inboxSearchOpen)
@@ -781,7 +758,7 @@ Panel {
   }
 
   function refreshMessages(scrollAfter) {
-    if (panel.previewState !== "")
+    if (!panel.opened || panel.previewState !== "")
       return;
     if (!panel.activeChat || !panel.activeChat.guid)
       return;
@@ -871,7 +848,7 @@ Panel {
   }
 
   function fetchMissingThumbs() {
-    if (panel.previewState !== "" || !panel.activeChat)
+    if (!panel.opened || panel.previewState !== "" || !panel.activeChat)
       return;
     if (thumbFlushTimer.running)
       panel.flushThumbUpdates();
@@ -1175,10 +1152,8 @@ Panel {
   onOpenedChanged: {
     if (panel.opened)
       panel.onOpen();
-    else {
-      panel.reactingMessageGuid = "";
-      panel.highlightedMessageGuid = "";
-    }
+    else
+      panel.stopThreadWork();
   }
 
   function onOpen() {
@@ -1189,6 +1164,7 @@ Panel {
       });
     } else if (panel.activeChat) {
       panel.refreshMessages(false);
+      panel.fetchMissingThumbs();
       Qt.callLater(function () {
         composerField.forceActiveFocus();
       });
@@ -1217,16 +1193,11 @@ Panel {
       panel.refreshChats(true);
       return;
     }
-    panel.messagesGeneration++;
-    panel.thumbsGeneration++;
+    panel.stopThreadWork();
     panel.chatsGeneration++;
     chatsProcess.running = false;
-    messagesProcess.running = false;
-    thumbsProcess.running = false;
     panel.fetchingChats = false;
-    panel.fetchingMessages = false;
     chatsTimeout.stop();
-    messagesTimeout.stop();
     if (panel.previewState === "bar")
       return;
     var now = Date.now();
@@ -1380,7 +1351,7 @@ Panel {
 
   // --- IPC -----------------------------------------------------------------
 
-  IpcHandler {
+  ShellIpc {
     target: panel.ipcTarget
 
     function open(): void { panel.open(); }
@@ -1667,7 +1638,7 @@ Panel {
           panel.confirmPending(active.localId, guids, dateMs);
         panel.errorText = "";
         panel.chatsFetchedAt = 0;
-        if (stillInChat) {
+        if (stillInChat && panel.opened && panel.previewState === "") {
           panel.refreshMessages(true);
           panel._postSendAttempts = 0;
           postSendRefreshTimer.interval = 1500;
@@ -1730,7 +1701,7 @@ Panel {
           panel.confirmPendingReaction(active.localId);
         panel.errorText = "";
         panel.chatsFetchedAt = 0;
-        if (stillInChat) {
+        if (stillInChat && panel.opened && panel.previewState === "") {
           panel.refreshMessages(false);
           panel._postSendAttempts = 0;
           postSendRefreshTimer.interval = 1500;
