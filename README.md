@@ -107,10 +107,10 @@ Get full contact names everywhere in ~15 seconds without turning on iCloud sync 
 | Context | Action |
 |---|---|
 | Bar icon | Left-click toggles panel; right-click refreshes |
-| Inbox | `j` / `k` or arrows move, `Enter` opens, `/` or `Ctrl+K` searches, `Alt+U` / `Ctrl+U` jumps to the next unread thread, `n` new message, `r` refresh, `Esc` clears search or closes |
-| Thread / Compose | `Enter` sends, `Esc` clears or goes back, `Ctrl+V` / `Ctrl+Shift+V` pastes text (or attaches clipboard image when no text is present) |
-| Messages | Click any thumbnail for full resolution (`xdg-open`); click any `http(s)` link for default browser |
-| Notifications | Click a notification to jump straight to that thread; toggle mute from the bell icon in the inbox header |
+| Inbox | `j` / `k` or arrows move, `Enter` opens, `c` copies the latest recent 2FA code, `/` or `Ctrl+K` searches, `Alt+U` / `Ctrl+U` jumps to the next unread thread, `n` new message, `r` refresh, `Esc` clears search or closes |
+| Thread / Compose | `Enter` sends, `Esc` clears or goes back, `Ctrl+Shift+C` copies the latest 2FA code in the open thread, `Ctrl+V` / `Ctrl+Shift+V` pastes text (or attaches clipboard image when no text is present) |
+| Messages | Click any 2FA code pill (inbox banner, inbox row, or message bubble) to copy to clipboard; click any thumbnail for full resolution (`xdg-open`); click any `http(s)` link for default browser |
+| Notifications | Click a normal notification to jump straight to that thread; 2FA notifications offer one-click **Copy `<code>`** (card click or button) plus **Open**; toggle mute from the bell icon in the inbox header |
 
 Optional per-widget settings in `~/.config/omarchy/shell.json`:
 
@@ -118,6 +118,7 @@ Optional per-widget settings in `~/.config/omarchy/shell.json`:
 {
   "id": "8thlyr.imessage",
   "notifications": true,
+  "autoCopy2fa": false,
   "pollIntervalSec": 15
 }
 ```
@@ -128,6 +129,7 @@ IPC commands (bind any Hyprland hotkey or call from scripts):
 omarchy-shell 8thlyr.imessage toggle
 omarchy-shell 8thlyr.imessage compose
 omarchy-shell 8thlyr.imessage openChat "<chat-guid>"
+omarchy-shell 8thlyr.imessage copyCode
 omarchy-shell 8thlyr.imessage unread
 omarchy-shell 8thlyr.imessage refresh
 ```
@@ -136,7 +138,7 @@ omarchy-shell 8thlyr.imessage refresh
 
 - Omarchy desktop (`omarchy-shell`, `omarchy plugin`, `omarchy-notification-send`)
 - Python 3 (stdlib only; PyGObject `gi` for the native portal file picker, or `zenity` fallback)
-- `wl-clipboard` (`wl-paste`) for clipboard image pasting and `xdg-utils` (`xdg-open`) for links and attachments
+- `wl-clipboard` (`wl-copy` / `wl-paste`) for one-click 2FA code copy and clipboard image pasting, and `xdg-utils` (`xdg-open`) for links and attachments
 - BlueBubbles Server 1.9+ with **Private API** enabled and helper connected
 
 ## Security

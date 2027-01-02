@@ -235,6 +235,65 @@ test("collectMissingThumbGuids prioritizes newest images and skips cached/failed
   assert.deepEqual(out, ["a-new", "a-old"]);
 });
 
+test("extractAuthCode detects real 2FA formats and rejects non-OTP numbers", () => {
+  // Positive cases
+  assert.equal(M.extractAuthCode("Your Apple Account code is: 482910. Do not share it with anyone."), "482910");
+  assert.equal(M.extractAuthCode("G-123456 is your Google verification code."), "123456");
+  assert.equal(M.extractAuthCode("Your verification code is 849-201"), "849201");
+  assert.equal(M.extractAuthCode("Your security code is 849 201. It expires in 10 minutes."), "849201");
+  assert.equal(M.extractAuthCode("482910 is your Instagram code. Don't share it."), "482910");
+  assert.equal(M.extractAuthCode("123-456 is your Amazon OTP."), "123456");
+  assert.equal(M.extractAuthCode("Use 839201 to verify your GitHub account."), "839201");
+  assert.equal(M.extractAuthCode("Your code is 839201\n\n@github.com #839201"), "839201");
+  assert.equal(M.extractAuthCode("Your 6-digit verification code is 482910"), "482910");
+  assert.equal(M.extractAuthCode("Stripe: Your one-time verification code expires in 5 minutes: 774102"), "774102");
+  assert.equal(M.extractAuthCode("Your verification code is A7B9K2."), "A7B9K2");
+  assert.equal(M.extractAuthCode("482910"), "482910");
+  assert.equal(M.extractAuthCode("123-456"), "123456");
+  assert.equal(M.extractAuthCode("Security PIN: 4829"), "4829");
+
+  // Negative cases (no false positives)
+  assert.equal(M.extractAuthCode("Call me at (630) 555-0142 or +1 847-555-0199"), "");
+  assert.equal(M.extractAuthCode("Meeting in 2026 at 14:30"), "");
+  assert.equal(M.extractAuthCode("Total is $1234.56 for order #1234567890"), "");
+  assert.equal(M.extractAuthCode("Check https://example.com/verify/482910"), "");
+  assert.equal(M.extractAuthCode("See you at 1234 Main St"), "");
+  assert.equal(M.extractAuthCode("2026"), "");
+  assert.equal(M.extractAuthCode("1234"), "");
+  assert.equal(M.extractAuthCode("Use promo code 554433 for 20% off"), "");
+  assert.equal(M.extractAuthCode("My zip code is 60601"), "");
+  assert.equal(M.extractAuthCode("Your verification code will expire soon."), "");
+  assert.equal(M.extractAuthCode("Code: PLEASE"), "");
+});
+
+test("findLatestAuthCode and findLatestThreadAuthCode pick newest incoming non-stale code", () => {
+  const now = 1797301000000;
+  const chats = [
+    { guid: "c1", title: "You", lastText: "Your code is 111111", lastFromMe: true, lastDateMs: now - 1000 },
+    { guid: "c2", title: "OldBank", lastText: "Your OTP is 222222", lastFromMe: false, lastDateMs: now - 30 * 60 * 1000 },
+    { guid: "c3", title: "Apple", lastText: "Your Apple Account code is: 482910.", lastFromMe: false, lastDateMs: now - 20000 },
+    { guid: "c4", title: "GitHub", lastText: "Use 839201 to verify your GitHub account.", lastFromMe: false, lastDateMs: now - 5000 }
+  ];
+  const latest = M.findLatestAuthCode(chats, now, 15 * 60 * 1000);
+  assert.deepEqual({ ...latest }, {
+    code: "839201",
+    chatGuid: "c4",
+    title: "GitHub",
+    dateMs: now - 5000
+  });
+
+  const msgs = [
+    { guid: "m1", text: "Your code is 111222", isFromMe: false, dateMs: now - 60000 },
+    { guid: "m2", text: "Your code is 333444", isFromMe: false, dateMs: now - 10000 },
+    { guid: "m3", text: "Your code is 555666", isFromMe: true, dateMs: now - 5000 }
+  ];
+  assert.deepEqual({ ...M.findLatestThreadAuthCode(msgs) }, {
+    code: "333444",
+    messageGuid: "m2",
+    dateMs: now - 10000
+  });
+});
+
 test("extractLinks only accepts http/https, trims punctuation, and detects link-only messages", () => {
   assert.equal(M.isSafeHttpUrl("https://x.com/test?a=1"), true);
   assert.equal(M.isSafeHttpUrl("file:///etc/passwd"), false);
@@ -481,6 +540,9 @@ test("IMessage.qml process guards, send timeout, and inbox shortcuts", () => {
   assert.match(qml, /function jumpToNextUnread\(/);
   assert.match(qml, /onTextKey:\s*function \(text, modifiers\)/);
   assert.match(qml, /M\.nextUnreadIndex\(/);
+  assert.match(qml, /function copyCode\(\): string/);
+  assert.match(qml, /M\.extractAuthCode\(/);
+  assert.match(qml, /M\.findLatestAuthCode\(/);
 });
 
 test("IMessage.qml safety audit: PlainText on every Text, neutralized tooltips, no shell commands", () => {

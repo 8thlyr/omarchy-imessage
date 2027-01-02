@@ -32,6 +32,12 @@
   "action.reply": "Reply",
   "action.cancelReply": "Cancel reply",
   "action.react": "Add reaction",
+  "action.copyCode": "Copy 2FA code %1",
+  "code.bannerLabel": "2FA · %1",
+  "code.copy": "Copy",
+  "code.copyWithValue": "Copy code %1",
+  "code.copied": "Copied",
+  "code.copiedWithValue": "Copied %1",
   "tapback.love": "Love",
   "tapback.like": "Like",
   "tapback.dislike": "Dislike",
@@ -70,6 +76,8 @@
   "empty.threadLoading": "Loading messages...",
   "empty.threadNone": "No messages in this conversation.",
   "status.noClipboardImage": "No image or file in clipboard.",
+  "status.copiedCode": "Copied 2FA code %1.",
+  "status.noRecentCode": "No recent 2FA code found.",
   "status.openingAttachment": "Opening %1...",
   "status.importedContacts": {
     "one": "Imported %1 contact.",
@@ -88,5 +96,6 @@
   "error.file": "Selected file could not be attached.",
   "error.attachment": "Could not open attachment.",
   "error.picker": "File picker is unavailable.",
+  "error.clipboard": "Could not copy to clipboard (install wl-clipboard).",
   "error.prefs": "Could not save preferences."
 }

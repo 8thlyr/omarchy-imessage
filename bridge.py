@@ -1081,11 +1081,180 @@ def safe_headline(text: str) -> str:
     return s or "iMessage"
 
 
+_WEB_OTP_RE = re.compile(
+    r"(?:^|\n)@[a-z0-9][a-z0-9.-]*\.[a-z]{2,}\s+#([0-9]{4,8}|[0-9]{3}[-\s][0-9]{3})(?![0-9])",
+    re.IGNORECASE,
+)
+_GOOGLE_OTP_RE = re.compile(r"(?:^|[^A-Za-z0-9])G-([0-9]{6})(?![0-9])")
+_STRIP_URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
+_STRIP_EMAIL_RE = re.compile(r"\b[^\s@]+@[^\s@]+\.[^\s@]+\b")
+_STRIP_PHONE_RE = re.compile(r"(?:\+?\d{1,3}[\s.-]?)?\(?\d{3}\)?[\s.-]\d{3}[\s.-]\d{4}\b")
+_STRIP_CURRENCY_RE = re.compile(r"[$€£¥]\s?\d[\d,]*(?:\.\d+)?")
+_STRIP_DATE_RE = re.compile(r"\b(?:\d{4}-\d{2}-\d{2}|\d{1,2}/\d{1,2}/\d{2,4})\b")
+_NON_OTP_CODE_PREFIX_RE = re.compile(
+    r"\b(?:promo|coupon|discount|referral|zip|postal|area|country|dress|source|error|status|gift|voucher)\s+code\b",
+    re.IGNORECASE,
+)
+_OTP_KEYWORD_RE = re.compile(
+    r"\b(?:verification|verify|verifying|one[- ]time|otp|2fa|mfa|passcode|pass\s*code|"
+    r"security\s+code|login\s+code|sign[- ]?in\s+code|auth(?:entication|orization)?\s+code|"
+    r"confirmation\s+code|access\s+code|validation\s+code|reset\s+code|recovery\s+code|"
+    r"account\s+code|pin|code)\b",
+    re.IGNORECASE,
+)
+_OTP_AFTER_KW_RE = re.compile(
+    r"\b(?:verification|verify|verifying|one[- ]time|otp|2fa|mfa|passcode|pass\s*code|"
+    r"security\s+code|login\s+code|sign[- ]?in\s+code|auth(?:entication|orization)?\s+code|"
+    r"confirmation\s+code|access\s+code|validation\s+code|reset\s+code|recovery\s+code|"
+    r"account\s+code|pin|code)\b[^.!?\n]{0,40}?(?:^|[^\d])(\d{4,8}|\d{3}[-\s]\d{3}|\d{4}[-\s]\d{4})(?!\d)",
+    re.IGNORECASE,
+)
+_OTP_BEFORE_KW_RE = re.compile(
+    r"(?:^|[^\d])(\d{4,8}|\d{3}[-\s]\d{3})(?!\d)[^.!?\n]{0,36}?\b"
+    r"(?:is\s+(?:your|the)\b[^.!?\n]{0,28}?\b(?:code|otp|passcode|pin|verification|2fa|one[- ]time)|"
+    r"to\s+(?:verify|confirm|sign\s*in|log\s*in|authenticate))\b",
+    re.IGNORECASE,
+)
+_OTP_ALNUM_RE = re.compile(
+    r"\b(?:verification|security|login|sign[- ]?in|confirmation|one[- ]time|2fa|auth(?:entication)?)"
+    r"\s+(?:code|otp|passcode)\s*(?:is\b|:)\s*([A-Z0-9]{6,8})\b|"
+    r"\b(?:otp|passcode|2fa\s+code)\s*(?:is\b|:)\s*([A-Z0-9]{6,8})\b",
+    re.IGNORECASE,
+)
+_OTP_BARE_RE = re.compile(r"^(\d{5,8}|\d{3}-\d{3})\.?$")
+_OTP_UNIT_FOLLOW_RE = re.compile(r"^\s*(?:min(?:s|utes?)?|sec(?:s|onds?)?|hr|hrs|hours?|days?|%|am|pm)\b", re.IGNORECASE)
+_OTP_TOKEN_SCAN_RE = re.compile(r"(?:^|[^\d])(\d{4,8}|\d{3}-\d{3})(?!\d)")
+_VALID_AUTH_CODE_RE = re.compile(r"^[A-Za-z0-9]{4,10}$")
+
+
+def _normalize_auth_code(raw: str) -> str:
+    code = re.sub(r"[-\s]+", "", str(raw or "")).strip()
+    if len(code) < 4 or len(code) > 8:
+        return ""
+    if not code.isalnum() or not any(ch.isdigit() for ch in code):
+        return ""
+    return code
+
+
+def extract_auth_code(text: str) -> str:
+    """Extract a 2FA / OTP verification code from message text, or empty string."""
+    s = str(text or "")
+    if len(s) < 4 or len(s) > 2000 or not any(ch.isdigit() for ch in s):
+        return ""
+
+    m = _WEB_OTP_RE.search(s)
+    if m:
+        return _normalize_auth_code(m.group(1))
+
+    m = _GOOGLE_OTP_RE.search(s)
+    if m:
+        return _normalize_auth_code(m.group(1))
+
+    m = _OTP_BARE_RE.match(s.strip())
+    if m:
+        return _normalize_auth_code(m.group(1))
+
+    cleaned = _STRIP_URL_RE.sub(" ", s)
+    cleaned = _STRIP_EMAIL_RE.sub(" ", cleaned)
+    cleaned = _STRIP_PHONE_RE.sub(" ", cleaned)
+    cleaned = _STRIP_CURRENCY_RE.sub(" ", cleaned)
+    cleaned = _STRIP_DATE_RE.sub(" ", cleaned)
+    cleaned = _NON_OTP_CODE_PREFIX_RE.sub(" ", cleaned)
+
+    if not _OTP_KEYWORD_RE.search(cleaned):
+        return ""
+
+    m = _OTP_AFTER_KW_RE.search(cleaned)
+    if m:
+        tail = cleaned[m.end():]
+        if not _OTP_UNIT_FOLLOW_RE.match(tail):
+            c1 = _normalize_auth_code(m.group(1))
+            if c1:
+                return c1
+
+    m = _OTP_BEFORE_KW_RE.search(cleaned)
+    if m:
+        c2 = _normalize_auth_code(m.group(1))
+        if c2:
+            return c2
+
+    m = _OTP_ALNUM_RE.search(cleaned)
+    if m:
+        tok = m.group(1) or m.group(2) or ""
+        if any(c.isdigit() for c in tok) and any("A" <= c <= "Z" for c in tok) and tok == tok.upper():
+            return _normalize_auth_code(tok)
+
+    if len(cleaned) <= 280:
+        candidates: list[str] = []
+        for match in _OTP_TOKEN_SCAN_RE.finditer(cleaned):
+            if len(candidates) >= 6:
+                break
+            if _OTP_UNIT_FOLLOW_RE.match(cleaned[match.end():]):
+                continue
+            cand = _normalize_auth_code(match.group(1))
+            if not cand:
+                continue
+            if len(cand) == 4 and cand.isdigit() and 1900 <= int(cand) <= 2099:
+                continue
+            candidates.append(cand)
+        for cand in candidates:
+            if len(cand) == 6:
+                return cand
+        if candidates:
+            return candidates[0]
+
+    return ""
+
+
+def copy_to_clipboard(text: str) -> None:
+    """Write text to the Wayland clipboard via wl-copy without blocking on its daemon."""
+    import subprocess
+    wl_copy = os.environ.get("OMARCHY_IMESSAGE_WL_COPY_BIN", "wl-copy")
+    try:
+        proc = subprocess.run(
+            [wl_copy],
+            input=text.encode("utf-8"),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=3,
+            check=False,
+        )
+    except FileNotFoundError:
+        fail("clipboard", "wl-copy not installed")
+    except subprocess.TimeoutExpired:
+        fail("clipboard", "Clipboard timed out")
+    if proc.returncode != 0:
+        fail("clipboard", f"wl-copy exited with status {proc.returncode}")
+
+
+def send_transient_notice(headline: str, body: str) -> bool:
+    import subprocess
+    notif_bin = os.environ.get("OMARCHY_IMESSAGE_NOTIFY_BIN", "omarchy-notification-send")
+    safe_head = safe_headline(headline)
+    safe_body = neutralize_markup(clean_text(body))[:240]
+    cmd = [
+        notif_bin,
+        "--app-name", "iMessage",
+        "-g", "󰆏",
+        "-u", "low",
+        "--transient",
+        "-t", "2500",
+        "--body-text", safe_body,
+        safe_head,
+    ]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=3, check=False)
+        return proc.returncode == 0
+    except Exception:
+        return False
+
+
 def send_desktop_notification(
     chat_guid: str,
     headline: str,
     body: str,
     image_path: str = "",
+    auth_code: str = "",
 ) -> bool:
     import subprocess
     notif_bin = os.environ.get("OMARCHY_IMESSAGE_NOTIFY_BIN", "omarchy-notification-send")
@@ -1094,14 +1263,24 @@ def send_desktop_notification(
     cmd = [
         notif_bin,
         "--app-name", "iMessage",
-        "-g", "󰍩",
+        "-g", "󰌋" if auth_code else "󰍩",
         "-u", "normal",
         "--body-text", safe_body,
     ]
     if image_path and Path(image_path).is_file():
         cmd.extend(["--image", image_path])
     cmd.append(safe_head)
-    cmd.extend(["--exec", "omarchy-shell", PLUGIN_ID, "openChat", chat_guid])
+    clean_code = str(auth_code or "").strip()
+    if clean_code and _VALID_AUTH_CODE_RE.match(clean_code) and not chat_guid.startswith("-"):
+        bridge_script = str(Path(__file__).resolve())
+        cmd.extend([
+            "--action", f"Copy {clean_code}",
+            sys.executable, bridge_script, "copy-code", "--code", clean_code, "--notify",
+            "--action", "Open",
+            "omarchy-shell", PLUGIN_ID, "openChat", chat_guid,
+        ])
+    else:
+        cmd.extend(["--exec", "omarchy-shell", PLUGIN_ID, "openChat", chat_guid])
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=3, check=False)
         return proc.returncode == 0
@@ -1198,6 +1377,7 @@ def cmd_chats(args: argparse.Namespace) -> None:
     muted = bool(prefs.get("muted", False))
     active_chat = (args.active_chat or "").strip()
     allow_notify = bool(args.notify) and (not muted)
+    auto_copy_2fa = bool(getattr(args, "auto_copy_2fa", False))
 
     res = bb_json(
         base_url,
@@ -1440,7 +1620,19 @@ def cmd_chats(args: argparse.Namespace) -> None:
             if cand["isGroup"] and detail.get("senderName"):
                 headline = f"{cand['title']}: {detail['senderName']}"
             body = detail.get("text") or cand["lastText"] or "New message"
-            if send_desktop_notification(cand["guid"], headline, body, detail.get("thumbPath") or ""):
+            auth_code = extract_auth_code(body)
+            if auth_code and auto_copy_2fa:
+                try:
+                    copy_to_clipboard(auth_code)
+                except BridgeError:
+                    pass
+            if send_desktop_notification(
+                cand["guid"],
+                headline,
+                body,
+                detail.get("thumbPath") or "",
+                auth_code=auth_code,
+            ):
                 notified_sent += 1
                 confirmed_updates[cand["guid"]] = int(cand["lastDateMs"])
 
@@ -2144,6 +2336,7 @@ def cmd_check(args: argparse.Namespace) -> None:
         "configPath": str(CONFIG_FILE),
         "configExists": CONFIG_FILE.is_file(),
         "configModeOk": False,
+        "wlCopy": bool(shutil.which("wl-copy")),
         "wlPaste": bool(shutil.which("wl-paste")),
         "xdgOpen": bool(shutil.which("xdg-open")),
         "notifySend": bool(shutil.which("omarchy-notification-send")),
@@ -2179,7 +2372,8 @@ def cmd_check(args: argparse.Namespace) -> None:
     print(f"BlueBubbles: {'ok' if checks['serverOk'] else 'FAILED'}"
           + (f" (v{checks['serverVersion']}, {checks.get('url', '')})" if checks["serverOk"] else ""))
     print(f"Private API: {'on' if checks['privateApi'] else 'OFF'} / helper {'connected' if checks['helperConnected'] else 'DISCONNECTED'}")
-    print(f"tools:       wl-paste={'ok' if checks['wlPaste'] else 'missing'}, "
+    print(f"tools:       wl-copy={'ok' if checks['wlCopy'] else 'missing'}, "
+          f"wl-paste={'ok' if checks['wlPaste'] else 'missing'}, "
           f"xdg-open={'ok' if checks['xdgOpen'] else 'missing'}, "
           f"omarchy-notification-send={'ok' if checks['notifySend'] else 'missing'}")
     sys.exit(0 if ok else 1)
@@ -2651,6 +2845,91 @@ def cmd_set_muted(args: argparse.Namespace) -> None:
     emit({"ok": True, "muted": val})
 
 
+def cmd_copy_text(args: argparse.Namespace) -> None:
+    text = str(args.text or "")
+    if not text:
+        fail("args", "Missing text to copy")
+    copy_to_clipboard(text)
+    if getattr(args, "notify", False):
+        send_transient_notice("Copied to clipboard", text[:120])
+    emit({"ok": True, "copied": True})
+
+
+def cmd_copy_code(args: argparse.Namespace) -> None:
+    explicit = str(getattr(args, "code", "") or "").strip()
+    notify = bool(getattr(args, "notify", False))
+    if explicit:
+        if not _VALID_AUTH_CODE_RE.match(explicit):
+            fail("args", "Invalid 2FA code")
+        copy_to_clipboard(explicit)
+        if notify:
+            send_transient_notice("Copied 2FA code", explicit)
+        emit({"ok": True, "code": explicit, "copied": True})
+
+    base_url, password = load_config()
+    contacts = load_contacts_map(base_url, password)
+    max_age_min = max(0, int(getattr(args, "max_age_min", 15)))
+    cutoff_ms = int((time.time() - max_age_min * 60) * 1000) if max_age_min > 0 else 0
+
+    res = bb_json(
+        base_url,
+        password,
+        "POST",
+        "/api/v1/chat/query",
+        json_body={
+            "limit": 20,
+            "offset": 0,
+            "with": ["lastMessage", "participants"],
+            "sort": "lastmessage",
+        },
+        timeout=CHAT_QUERY_TIMEOUT_SEC,
+    )
+    best: dict[str, Any] | None = None
+    for row in res.get("data") or []:
+        if not isinstance(row, dict) or row.get("isArchived"):
+            continue
+        last = row.get("lastMessage") if isinstance(row.get("lastMessage"), dict) else {}
+        if not last or last.get("isFromMe"):
+            continue
+        date_ms = int(last.get("dateCreated") or 0)
+        if cutoff_ms > 0 and date_ms > 0 and date_ms < cutoff_ms:
+            continue
+        text = clean_text(last.get("text"))
+        code = extract_auth_code(text)
+        if not code:
+            continue
+        if best is not None and date_ms <= best["dateMs"]:
+            continue
+        guid = str(row.get("guid") or "").strip()
+        participants_raw = row.get("participants") or []
+        addresses = [
+            str(p.get("address") or "").strip()
+            for p in participants_raw
+            if isinstance(p, dict) and str(p.get("address") or "").strip()
+        ]
+        display_name = clean_text(row.get("displayName"))
+        chat_id = str(row.get("chatIdentifier") or "").strip()
+        primary_handle = addresses[0] if addresses else chat_id
+        title = display_name or resolve_name(primary_handle, contacts)
+        best = {
+            "code": code,
+            "chatGuid": guid,
+            "sender": title,
+            "dateMs": date_ms,
+        }
+
+    if best is None:
+        if notify:
+            send_transient_notice("No recent 2FA code", f"No code found in the last {max_age_min} min" if max_age_min > 0 else "No code found")
+        emit({"ok": False, "reason": "no-code"})
+
+    copy_to_clipboard(best["code"])
+    if notify:
+        detail = f"{best['code']} from {best['sender']}" if best["sender"] else best["code"]
+        send_transient_notice("Copied 2FA code", detail)
+    emit({"ok": True, "copied": True, **best})
+
+
 class _Args:
     """Tiny Namespace stand-in so normal CLI calls skip importing argparse."""
 
@@ -2661,7 +2940,12 @@ class _Args:
 _CLI_SPECS: dict[str, dict[str, Any]] = {
     "chats": {
         "func": "cmd_chats", "positionals": [],
-        "options": {"--limit": ("int", 10), "--notify": ("flag", False), "--active-chat": ("str", "")},
+        "options": {
+            "--limit": ("int", 10),
+            "--notify": ("flag", False),
+            "--active-chat": ("str", ""),
+            "--auto-copy-2fa": ("flag", False),
+        },
     },
     "messages": {
         "func": "cmd_messages", "positionals": ["chat_guid"],
@@ -2699,6 +2983,14 @@ _CLI_SPECS: dict[str, dict[str, Any]] = {
     },
     "pick-file": {"func": "cmd_pick_file", "positionals": [], "options": {}},
     "paste-clipboard": {"func": "cmd_paste_clipboard", "positionals": [], "options": {}},
+    "copy-text": {
+        "func": "cmd_copy_text", "positionals": ["text"],
+        "options": {"--notify": ("flag", False)},
+    },
+    "copy-code": {
+        "func": "cmd_copy_code", "positionals": [],
+        "options": {"--code": ("str", ""), "--max-age-min": ("int", 15), "--notify": ("flag", False)},
+    },
     "set-alias": {"func": "cmd_set_alias", "positionals": ["handle", "name"], "options": {}},
     "set-muted": {"func": "cmd_set_muted", "positionals": ["state"], "options": {}},
 }
@@ -2801,6 +3093,7 @@ def _build_argparse_parser() -> Any:
     p_chats.add_argument("--limit", type=int, default=10)
     p_chats.add_argument("--notify", action="store_true")
     p_chats.add_argument("--active-chat", default="")
+    p_chats.add_argument("--auto-copy-2fa", action="store_true")
     p_chats.set_defaults(func=cmd_chats)
 
     p_msgs = sub.add_parser("messages")
@@ -2861,6 +3154,17 @@ def _build_argparse_parser() -> Any:
 
     p_paste = sub.add_parser("paste-clipboard")
     p_paste.set_defaults(func=cmd_paste_clipboard)
+
+    p_copy_text = sub.add_parser("copy-text")
+    p_copy_text.add_argument("text")
+    p_copy_text.add_argument("--notify", action="store_true")
+    p_copy_text.set_defaults(func=cmd_copy_text)
+
+    p_copy_code = sub.add_parser("copy-code")
+    p_copy_code.add_argument("--code", default="")
+    p_copy_code.add_argument("--max-age-min", type=int, default=15)
+    p_copy_code.add_argument("--notify", action="store_true")
+    p_copy_code.set_defaults(func=cmd_copy_code)
 
     p_alias = sub.add_parser("set-alias")
     p_alias.add_argument("handle")

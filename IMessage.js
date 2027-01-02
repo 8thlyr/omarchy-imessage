@@ -1063,6 +1063,163 @@ function isSingleLinkMessage(text, links) {
   return String(text || "").trim() === links[0].url;
 }
 
+// --- 2FA / OTP verification code extraction ------------------------------
+
+var WEB_OTP_RE = /(?:^|\n)@[a-z0-9][a-z0-9.-]*\.[a-z]{2,}\s+#([0-9]{4,8}|[0-9]{3}[-\s][0-9]{3})(?![0-9])/i;
+var GOOGLE_OTP_RE = /(?:^|[^A-Za-z0-9])G-([0-9]{6})(?![0-9])/;
+var STRIP_URL_RE = /https?:\/\/\S+/gi;
+var STRIP_EMAIL_RE = /\b[^\s@]+@[^\s@]+\.[^\s@]+\b/g;
+var STRIP_PHONE_RE = /(?:\+?\d{1,3}[\s.-]?)?\(?\d{3}\)?[\s.-]\d{3}[\s.-]\d{4}\b/g;
+var STRIP_CURRENCY_RE = /[$€£¥]\s?\d[\d,]*(?:\.\d+)?/g;
+var STRIP_DATE_RE = /\b(?:\d{4}-\d{2}-\d{2}|\d{1,2}\/\d{1,2}\/\d{2,4})\b/g;
+var NON_OTP_CODE_PREFIX_RE = /\b(?:promo|coupon|discount|referral|zip|postal|area|country|dress|source|error|status|gift|voucher)\s+code\b/gi;
+var OTP_KEYWORD_RE = /\b(?:verification|verify|verifying|one[- ]time|otp|2fa|mfa|passcode|pass\s*code|security\s+code|login\s+code|sign[- ]?in\s+code|auth(?:entication|orization)?\s+code|confirmation\s+code|access\s+code|validation\s+code|reset\s+code|recovery\s+code|account\s+code|pin|code)\b/i;
+var OTP_AFTER_KW_RE = /\b(?:verification|verify|verifying|one[- ]time|otp|2fa|mfa|passcode|pass\s*code|security\s+code|login\s+code|sign[- ]?in\s+code|auth(?:entication|orization)?\s+code|confirmation\s+code|access\s+code|validation\s+code|reset\s+code|recovery\s+code|account\s+code|pin|code)\b[^.!?\n]{0,40}?(?:^|[^\d])(\d{4,8}|\d{3}[-\s]\d{3}|\d{4}[-\s]\d{4})(?![\d])/i;
+var OTP_BEFORE_KW_RE = /(?:^|[^\d])(\d{4,8}|\d{3}[-\s]\d{3})(?!\d)[^.!?\n]{0,36}?\b(?:is\s+(?:your|the)\b[^.!?\n]{0,28}?\b(?:code|otp|passcode|pin|verification|2fa|one[- ]time)|to\s+(?:verify|confirm|sign\s*in|log\s*in|authenticate))\b/i;
+var OTP_ALNUM_RE = /\b(?:verification|security|login|sign[- ]?in|confirmation|one[- ]time|2fa|auth(?:entication)?)\s+(?:code|otp|passcode)\s*(?:is\b|:)\s*([A-Z0-9]{6,8})\b|\b(?:otp|passcode|2fa\s+code)\s*(?:is\b|:)\s*([A-Z0-9]{6,8})\b/i;
+var OTP_BARE_RE = /^(\d{5,8}|\d{3}-\d{3})\.?$/;
+var OTP_UNIT_FOLLOW_RE = /^\s*(?:min(?:s|utes?)?|sec(?:s|onds?)?|hr|hrs|hours?|days?|%|am|pm)\b/i;
+var OTP_TOKEN_SCAN_RE = /(?:^|[^\d])(\d{4,8}|\d{3}-\d{3})(?!\d)/g;
+
+function normalizeAuthCode(raw) {
+  var code = String(raw || "").replace(/[-\s]/g, "").trim();
+  if (code.length < 4 || code.length > 8)
+    return "";
+  if (!/^[A-Za-z0-9]+$/.test(code) || !/\d/.test(code))
+    return "";
+  return code;
+}
+
+function isLikelyYear(code) {
+  if (!/^\d{4}$/.test(code))
+    return false;
+  var n = Number(code);
+  return n >= 1900 && n <= 2099;
+}
+
+function extractAuthCode(text) {
+  var s = String(text || "");
+  if (s.length < 4 || s.length > MAX_TEXT || !/\d/.test(s))
+    return "";
+
+  var trimmed = s.trim();
+  var webMatch = WEB_OTP_RE.exec(s);
+  if (webMatch)
+    return normalizeAuthCode(webMatch[1]);
+
+  var googleMatch = GOOGLE_OTP_RE.exec(s);
+  if (googleMatch)
+    return normalizeAuthCode(googleMatch[1]);
+
+  var bareMatch = OTP_BARE_RE.exec(trimmed);
+  if (bareMatch)
+    return normalizeAuthCode(bareMatch[1]);
+
+  var cleaned = s
+    .replace(STRIP_URL_RE, " ")
+    .replace(STRIP_EMAIL_RE, " ")
+    .replace(STRIP_PHONE_RE, " ")
+    .replace(STRIP_CURRENCY_RE, " ")
+    .replace(STRIP_DATE_RE, " ")
+    .replace(NON_OTP_CODE_PREFIX_RE, " ");
+
+  if (!OTP_KEYWORD_RE.test(cleaned))
+    return "";
+
+  var afterMatch = OTP_AFTER_KW_RE.exec(cleaned);
+  if (afterMatch) {
+    var tail = cleaned.slice(afterMatch.index + afterMatch[0].length);
+    if (!OTP_UNIT_FOLLOW_RE.test(tail)) {
+      var c1 = normalizeAuthCode(afterMatch[1]);
+      if (c1 !== "")
+        return c1;
+    }
+  }
+
+  var beforeMatch = OTP_BEFORE_KW_RE.exec(cleaned);
+  if (beforeMatch) {
+    var c2 = normalizeAuthCode(beforeMatch[1]);
+    if (c2 !== "")
+      return c2;
+  }
+
+  var alnumMatch = OTP_ALNUM_RE.exec(cleaned);
+  if (alnumMatch) {
+    var tok = String(alnumMatch[1] || alnumMatch[2] || "");
+    if (/[A-Z]/.test(tok) && /\d/.test(tok) && tok === tok.toUpperCase())
+      return normalizeAuthCode(tok);
+  }
+
+  if (cleaned.length <= 280) {
+    OTP_TOKEN_SCAN_RE.lastIndex = 0;
+    var candidates = [];
+    var m;
+    while ((m = OTP_TOKEN_SCAN_RE.exec(cleaned)) !== null && candidates.length < 6) {
+      var afterTok = cleaned.slice(m.index + m[0].length);
+      if (OTP_UNIT_FOLLOW_RE.test(afterTok))
+        continue;
+      var cand = normalizeAuthCode(m[1]);
+      if (cand !== "" && !isLikelyYear(cand))
+        candidates.push(cand);
+    }
+    for (var i = 0; i < candidates.length; i++) {
+      if (candidates[i].length === 6)
+        return candidates[i];
+    }
+    if (candidates.length > 0)
+      return candidates[0];
+  }
+
+  return "";
+}
+
+function findLatestAuthCode(chats, nowMs, maxAgeMs) {
+  if (!Array.isArray(chats) || chats.length === 0)
+    return null;
+  var now = Number(nowMs) || Date.now();
+  var limit = maxAgeMs === undefined ? (15 * 60 * 1000) : Number(maxAgeMs);
+  var best = null;
+  for (var i = 0; i < chats.length; i++) {
+    var c = chats[i];
+    if (!c || c.lastFromMe)
+      continue;
+    var dateMs = Number(c.lastDateMs) || 0;
+    if (limit > 0 && dateMs > 0 && (now - dateMs) > limit)
+      continue;
+    var code = extractAuthCode(c.lastText);
+    if (code === "")
+      continue;
+    if (!best || dateMs > best.dateMs) {
+      best = {
+        code: code,
+        chatGuid: String(c.guid || ""),
+        title: String(c.title || ""),
+        dateMs: dateMs
+      };
+    }
+  }
+  return best;
+}
+
+function findLatestThreadAuthCode(messages) {
+  if (!Array.isArray(messages) || messages.length === 0)
+    return null;
+  for (var i = messages.length - 1; i >= 0; i--) {
+    var msg = messages[i];
+    if (!msg || msg.isFromMe)
+      continue;
+    var code = extractAuthCode(msg.text);
+    if (code !== "") {
+      return {
+        code: code,
+        messageGuid: String(msg.guid || ""),
+        dateMs: Number(msg.dateMs) || 0
+      };
+    }
+  }
+  return null;
+}
+
 function parseContacts(raw) {
   var data = parseJson(raw);
   if (!data.ok || !Array.isArray(data.contacts))

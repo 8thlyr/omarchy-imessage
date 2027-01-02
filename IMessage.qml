@@ -29,6 +29,8 @@ Panel {
   readonly property string refreshGlyph: "󰑐"
   readonly property string backGlyph: "󰁍"
   readonly property string attachGlyph: "󰡼"
+  readonly property string copyGlyph: "󰆏"
+  readonly property string keyGlyph: "󰌋"
   readonly property string pasteGlyph: "󰆒"
   readonly property string sendGlyph: "󰒊"
   readonly property string closeGlyph: "󰅖"
@@ -57,6 +59,7 @@ Panel {
   readonly property int messageLimit: 30
   readonly property int refetchAfterMs: 5 * 1000
   readonly property bool notificationsAllowed: panel.setting("notifications", true) !== false
+  readonly property bool autoCopy2fa: panel.setting("autoCopy2fa", false) === true
   readonly property int pollIntervalMs: Math.max(5, Number(panel.setting("pollIntervalSec", 15)) || 15) * 1000
 
   readonly property color foreground: bar ? bar.foreground : Commons.Color.foreground
@@ -119,6 +122,7 @@ Panel {
   property double nowMs: Date.now()
   property string errorText: ""
   property string noticeText: ""
+  property string copiedCode: ""
   property int cursor: 0
   property bool cursorActive: false
   // Used by omarchy agent look plugin to inspect states without editing QML.
@@ -159,6 +163,9 @@ Panel {
   readonly property var composeSuggestions: panel.composeMode
     ? M.filterSuggestions(composeToField.text, panel.chats, panel.contacts, 4)
     : []
+
+  readonly property var latestAuthCode: M.findLatestAuthCode(panel.chats, panel.nowMs, 15 * 60 * 1000)
+  readonly property var activeThreadAuthCode: panel.activeChat ? M.findLatestThreadAuthCode(panel.messages) : null
 
   readonly property var filteredChats: M.filterChats(panel.chats, panel.inboxFilter)
 
@@ -222,6 +229,7 @@ Panel {
     if (c === "unreadable") return strings.t("error.unreadable");
     if (c === "file") return d !== "" ? d : strings.t("error.file");
     if (c === "picker") return strings.t("error.picker");
+    if (c === "clipboard") return d !== "" ? d : strings.t("error.clipboard");
     if (c === "prefs") return strings.t("error.prefs");
     if (c === "newChat" || c === "args") return d !== "" ? d : strings.t("error.newChat");
     if (c === "http") return d !== "" ? (strings.t("error.http") + " (" + d + ")") : strings.t("error.http");
@@ -257,8 +265,11 @@ Panel {
     chatsProcess.nextGen = panel.chatsGeneration;
     chatsTimeout.restart();
     var args = ["python3", panel.bridgePath, "chats", "--limit", String(panel.chatLimit)];
-    if (panel.notificationsAllowed && !panel.muted)
+    if (panel.notificationsAllowed && !panel.muted) {
       args.push("--notify");
+      if (panel.autoCopy2fa)
+        args.push("--auto-copy-2fa");
+    }
     if (panel.opened && panel.activeChat && panel.activeChat.guid)
       args.push("--active-chat", String(panel.activeChat.guid));
     chatsProcess.command = args;
@@ -1089,6 +1100,43 @@ Panel {
     openUrlProcess.running = true;
   }
 
+  function copyAuthCode(code, notifyDesktop) {
+    var clean = String(code || "").trim();
+    if (!/^[A-Za-z0-9]{4,10}$/.test(clean))
+      return false;
+    panel.copiedCode = clean;
+    copiedResetTimer.restart();
+    panel.errorText = "";
+    panel.showNotice(strings.t("status.copiedCode").arg(clean));
+    if (panel.previewState !== "")
+      return true;
+    if (copyCodeProcess.running)
+      copyCodeProcess.running = false;
+    var cmd = ["python3", panel.bridgePath, "copy-code", "--code", clean];
+    if (notifyDesktop === true)
+      cmd.push("--notify");
+    copyCodeProcess.command = cmd;
+    copyCodeProcess.running = true;
+    return true;
+  }
+
+  function copyLatestAuthCode(notifyDesktop) {
+    if (panel.latestAuthCode && panel.latestAuthCode.code) {
+      panel.copyAuthCode(panel.latestAuthCode.code, notifyDesktop === true);
+      return panel.latestAuthCode.code;
+    }
+    if (panel.previewState !== "")
+      return "none";
+    if (copyCodeProcess.running)
+      copyCodeProcess.running = false;
+    var cmd = ["python3", panel.bridgePath, "copy-code"];
+    if (notifyDesktop === true)
+      cmd.push("--notify");
+    copyCodeProcess.command = cmd;
+    copyCodeProcess.running = true;
+    return "pending";
+  }
+
   // --- inline contact rename (1:1 chats) -----------------------------------
 
   function startRename() {
@@ -1224,6 +1272,51 @@ Panel {
     panel.errorText = "";
     panel.noticeText = "";
 
+    if (panel.previewState === "inbox-2fa" || panel.previewState === "thread-2fa") {
+      demoChats.unshift({
+        index: 0,
+        guid: "demo-2fa",
+        title: "Apple",
+        subtitle: "33221",
+        handle: "33221",
+        isGroup: false,
+        participantCount: 1,
+        lastText: "Your Apple Account code is: 482910. Do not share it with anyone.",
+        lastDateMs: now - 45000,
+        lastFromMe: false,
+        unread: true
+      });
+      for (var di = 0; di < demoChats.length; di++)
+        demoChats[di].index = di;
+      panel.chats = demoChats;
+      panel.unreadCount = 3;
+    }
+
+    if (panel.previewState === "thread-2fa") {
+      panel.composeMode = false;
+      panel.activeChat = demoChats[0];
+      panel.stagedFile = null;
+      panel.pendingReactions = [];
+      panel.serverMessages = [
+        {
+          guid: "m-2fa-1",
+          text: "Your Apple Account code is: 482910. Do not share it with anyone.",
+          isFromMe: false,
+          dateMs: now - 45000,
+          dateDeliveredMs: 0,
+          dateReadMs: 0,
+          senderName: "Apple",
+          attachments: [],
+          reactions: [],
+          replyTo: null
+        }
+      ];
+      panel.rebuildThreadMessages();
+      panel.open();
+      panel.scrollThreadToBottom();
+      return;
+    }
+
     if (panel.previewState === "thread" || panel.previewState === "thread-react" || panel.previewState === "thread-reply") {
       panel.composeMode = false;
       panel.activeChat = demoChats[0];
@@ -1329,7 +1422,7 @@ Panel {
         ? { path: panel.previewPhotoPath, name: "desk-coffee.png", size: 245760, isImage: true }
         : null;
       panel.open();
-    } else if (panel.previewState === "inbox" || panel.previewState === "inbox-search") {
+    } else if (panel.previewState === "inbox" || panel.previewState === "inbox-search" || panel.previewState === "inbox-2fa") {
       panel.composeMode = false;
       panel.activeChat = null;
       panel.stagedFile = null;
@@ -1373,6 +1466,9 @@ Panel {
       panel.previewPhotoPath = String(photoPath || "");
       panel.previewState = String(mode || "");
       return "ok";
+    }
+    function copyCode(): string {
+      return panel.copyLatestAuthCode(true);
     }
     function refresh(): string {
       panel.refreshChats(true);
@@ -1422,6 +1518,12 @@ Panel {
     id: noticeTimer
     interval: 3500
     onTriggered: panel.noticeText = ""
+  }
+
+  Timer {
+    id: copiedResetTimer
+    interval: 2200
+    onTriggered: panel.copiedCode = ""
   }
 
   Timer {
@@ -1930,6 +2032,30 @@ Panel {
   }
 
   Process {
+    id: copyCodeProcess
+    stdout: StdioCollector { id: copyCodeOut; waitForEnd: true }
+    stderr: StdioCollector { waitForEnd: true }
+    onExited: function (exitCode) {
+      var parsed = null;
+      try {
+        parsed = M.parseJson(copyCodeOut.text);
+      } catch (_e) {
+        parsed = null;
+      }
+      if (exitCode === 0 && parsed && parsed.ok && parsed.code) {
+        panel.copiedCode = String(parsed.code);
+        copiedResetTimer.restart();
+        panel.errorText = "";
+        panel.showNotice(strings.t("status.copiedCode").arg(panel.copiedCode));
+      } else if (parsed && parsed.reason === "no-code") {
+        panel.showNotice(strings.t("status.noRecentCode"));
+      } else if (exitCode !== 0 && parsed && parsed.error) {
+        panel.errorText = panel.errorMessage(parsed.error, parsed.detail);
+      }
+    }
+  }
+
+  Process {
     id: aliasProcess
     stdout: StdioCollector { id: aliasOut; waitForEnd: true }
     stderr: StdioCollector { waitForEnd: true }
@@ -2035,7 +2161,10 @@ Panel {
             return;
           }
         }
-        if (key === "n" && !panel.composeMode && !panel.activeChat) {
+        if (key === "c" && !ctrl && !alt && !panel.composeMode && !panel.activeChat) {
+          if (panel.latestAuthCode && panel.latestAuthCode.code)
+            panel.copyAuthCode(panel.latestAuthCode.code, false);
+        } else if (key === "n" && !panel.composeMode && !panel.activeChat) {
           panel.startCompose();
         } else if (key === "r" && !ctrl && !alt) {
           if (panel.activeChat) {
@@ -2174,12 +2303,136 @@ Panel {
             }
           }
 
+          // Quick-copy banner when a recent incoming 2FA code arrived
+          Rectangle {
+            id: authCodeBanner
+
+            readonly property bool hasCode: panel.latestAuthCode !== null
+            readonly property string codeValue: hasCode ? String(panel.latestAuthCode.code || "") : ""
+            readonly property bool isCopied: codeValue !== "" && panel.copiedCode === codeValue
+
+            visible: hasCode
+            width: parent.width
+            height: visible ? authCodeBannerRow.implicitHeight + Style.space(12) : 0
+            radius: Math.max(Style.space(6), Style.cornerRadius)
+            color: Qt.rgba(panel.accent.r, panel.accent.g, panel.accent.b, bannerMouse.containsMouse ? 0.22 : 0.14)
+            border.width: Math.max(1, Style.normalBorderWidth)
+            border.color: Qt.rgba(panel.accent.r, panel.accent.g, panel.accent.b, 0.55)
+
+            MouseArea {
+              id: bannerMouse
+
+              anchors.fill: parent
+              hoverEnabled: true
+              cursorShape: Qt.PointingHandCursor
+              onClicked: panel.copyAuthCode(authCodeBanner.codeValue, false)
+            }
+
+            RowLayout {
+              id: authCodeBannerRow
+
+              anchors.left: parent.left
+              anchors.right: parent.right
+              anchors.verticalCenter: parent.verticalCenter
+              anchors.leftMargin: Style.space(10)
+              anchors.rightMargin: Style.space(10)
+              spacing: Style.space(8)
+
+              Text {
+                text: panel.keyGlyph
+                textFormat: Text.PlainText
+                color: panel.accent
+                font.family: panel.fontFamily
+                font.pixelSize: Style.font.body
+              }
+
+              ColumnLayout {
+                Layout.fillWidth: true
+                spacing: 0
+
+                Text {
+                  Layout.fillWidth: true
+                  text: authCodeBanner.hasCode
+                    ? strings.t("code.bannerLabel").arg(String(panel.latestAuthCode.title || ""))
+                    : ""
+                  textFormat: Text.PlainText
+                  color: panel.dim
+                  font.family: panel.fontFamily
+                  font.pixelSize: Style.font.caption
+                  elide: Text.ElideRight
+                  maximumLineCount: 1
+                }
+
+                Text {
+                  Layout.fillWidth: true
+                  text: authCodeBanner.codeValue
+                  textFormat: Text.PlainText
+                  color: panel.foreground
+                  font.family: panel.fontFamily
+                  font.pixelSize: Style.font.title
+                  font.bold: true
+                  elide: Text.ElideRight
+                  maximumLineCount: 1
+                }
+              }
+
+              Rectangle {
+                implicitWidth: bannerCopyRow.implicitWidth + Style.space(14)
+                implicitHeight: bannerCopyRow.implicitHeight + Style.space(8)
+                radius: Math.round(implicitHeight / 2)
+                color: Qt.rgba(panel.accent.r, panel.accent.g, panel.accent.b, authCodeBanner.isCopied ? 0.34 : 0.24)
+
+                Row {
+                  id: bannerCopyRow
+
+                  anchors.centerIn: parent
+                  spacing: Style.space(5)
+
+                  Text {
+                    text: authCodeBanner.isCopied ? panel.checkGlyph : panel.copyGlyph
+                    textFormat: Text.PlainText
+                    color: panel.accent
+                    font.family: panel.fontFamily
+                    font.pixelSize: Style.font.caption
+                    font.bold: true
+                  }
+
+                  Text {
+                    text: authCodeBanner.isCopied ? strings.t("code.copied") : strings.t("code.copy")
+                    textFormat: Text.PlainText
+                    color: panel.foreground
+                    font.family: panel.fontFamily
+                    font.pixelSize: Style.font.caption
+                    font.bold: true
+                  }
+                }
+              }
+            }
+
+            PanelToolTip {
+              visible: bannerMouse.containsMouse && authCodeBanner.codeValue !== ""
+              text: M.neutralize(strings.t("action.copyCode").arg(authCodeBanner.codeValue))
+              fontFamily: panel.fontFamily
+            }
+          }
+
           Text {
             width: parent.width
             visible: panel.errorText !== ""
             text: panel.errorText
             textFormat: Text.PlainText
             color: Commons.Color.urgent
+            font.family: panel.fontFamily
+            font.pixelSize: Style.font.caption
+            wrapMode: Text.WordWrap
+          }
+
+          Text {
+            width: parent.width
+            visible: panel.noticeText !== "" && panel.errorText === ""
+            text: panel.noticeText
+            textFormat: Text.PlainText
+            color: panel.dim
             font.family: panel.fontFamily
             font.pixelSize: Style.font.caption
             wrapMode: Text.WordWrap
@@ -2992,6 +3245,11 @@ Panel {
                 }
                 var ctrl = (event.modifiers & Qt.ControlModifier) !== 0;
                 var shift = (event.modifiers & Qt.ShiftModifier) !== 0;
+                if (ctrl && shift && event.key === Qt.Key_C && panel.activeThreadAuthCode) {
+                  panel.copyAuthCode(panel.activeThreadAuthCode.code, false);
+                  event.accepted = true;
+                  return;
+                }
                 if (ctrl && event.key === Qt.Key_V) {
                   if (shift) {
                     var before = composerField.text;
@@ -3030,6 +3288,8 @@ Panel {
     property var chat: ({})
     property int rowIndex: 0
     readonly property bool isUnread: chatRow.chat.unread === true
+    readonly property string authCode: chatRow.chat.lastFromMe ? "" : M.extractAuthCode(chatRow.chat.lastText)
+    readonly property bool authCodeCopied: authCode !== "" && panel.copiedCode === authCode
     readonly property string previewLine: {
       var raw = String(chatRow.chat.lastText || "");
       if (raw === "")
@@ -3113,15 +3373,74 @@ Panel {
           }
         }
 
-        Text {
+        RowLayout {
           Layout.fillWidth: true
-          text: chatRow.previewLine
-          textFormat: Text.PlainText
-          color: chatRow.isUnread ? panel.foreground : panel.dim
-          font.family: panel.fontFamily
-          font.pixelSize: Style.font.caption
-          elide: Text.ElideRight
-          maximumLineCount: 1
+          spacing: Style.space(6)
+
+          Text {
+            Layout.fillWidth: true
+            text: chatRow.previewLine
+            textFormat: Text.PlainText
+            color: chatRow.isUnread ? panel.foreground : panel.dim
+            font.family: panel.fontFamily
+            font.pixelSize: Style.font.caption
+            elide: Text.ElideRight
+            maximumLineCount: 1
+          }
+
+          Rectangle {
+            id: rowCodePill
+
+            visible: chatRow.authCode !== ""
+            implicitWidth: rowCodeContent.implicitWidth + Style.space(10)
+            implicitHeight: rowCodeContent.implicitHeight + Style.space(4)
+            radius: Math.round(implicitHeight / 2)
+            color: Qt.rgba(panel.accent.r, panel.accent.g, panel.accent.b, rowCodeMouse.containsMouse ? 0.32 : 0.18)
+            border.width: 1
+            border.color: Qt.rgba(panel.accent.r, panel.accent.g, panel.accent.b, 0.55)
+
+            Row {
+              id: rowCodeContent
+
+              anchors.centerIn: parent
+              spacing: Style.space(4)
+
+              Text {
+                text: chatRow.authCodeCopied ? panel.checkGlyph : panel.copyGlyph
+                textFormat: Text.PlainText
+                color: panel.accent
+                font.family: panel.fontFamily
+                font.pixelSize: Style.font.caption
+              }
+
+              Text {
+                text: chatRow.authCodeCopied ? strings.t("code.copied") : chatRow.authCode
+                textFormat: Text.PlainText
+                color: panel.foreground
+                font.family: panel.fontFamily
+                font.pixelSize: Style.font.caption
+                font.bold: true
+              }
+            }
+
+            MouseArea {
+              id: rowCodeMouse
+
+              anchors.fill: parent
+              hoverEnabled: true
+              cursorShape: Qt.PointingHandCursor
+              onClicked: function (mouse) {
+                mouse.accepted = true;
+                panel.copyAuthCode(chatRow.authCode, false);
+              }
+            }
+
+            PanelToolTip {
+              visible: rowCodeMouse.containsMouse
+              text: M.neutralize(strings.t("action.copyCode").arg(chatRow.authCode))
+              fontFamily: panel.fontFamily
+            }
+          }
         }
       }
     }
@@ -3156,6 +3475,8 @@ Panel {
       : ""
     readonly property var msgLinks: M.extractLinks(msgRow.msg.text)
     readonly property bool linkOnly: M.isSingleLinkMessage(msgRow.msg.text, msgRow.msgLinks)
+    readonly property string msgAuthCode: M.extractAuthCode(msgRow.msg.text)
+    readonly property bool msgAuthCodeCopied: msgAuthCode !== "" && panel.copiedCode === msgAuthCode
     readonly property real maxBubbleWidth: Math.round(msgRow.width * 0.78)
 
     spacing: Style.space(3)
@@ -3660,6 +3981,64 @@ Panel {
                 cursorShape: Qt.PointingHandCursor
                 onClicked: panel.openUrl(linkChip.modelData.url)
               }
+            }
+          }
+
+          // One-click 2FA code copy pill
+          Rectangle {
+            id: msgCodePill
+
+            visible: msgRow.msgAuthCode !== ""
+            implicitWidth: Math.min(bubble.innerMaxW, msgCodeRow.implicitWidth + Style.space(16))
+            implicitHeight: msgCodeRow.implicitHeight + Style.space(8)
+            Layout.preferredWidth: implicitWidth
+            Layout.preferredHeight: implicitHeight
+            Layout.maximumWidth: bubble.innerMaxW
+            radius: Math.round(implicitHeight / 2)
+            color: Qt.rgba(panel.accent.r, panel.accent.g, panel.accent.b, msgCodeMouse.containsMouse ? 0.34 : 0.20)
+            border.width: 1
+            border.color: Qt.rgba(panel.accent.r, panel.accent.g, panel.accent.b, 0.62)
+
+            Row {
+              id: msgCodeRow
+
+              anchors.centerIn: parent
+              spacing: Style.space(6)
+
+              Text {
+                text: msgRow.msgAuthCodeCopied ? panel.checkGlyph : panel.copyGlyph
+                textFormat: Text.PlainText
+                color: panel.accent
+                font.family: panel.fontFamily
+                font.pixelSize: Style.font.caption
+                font.bold: true
+              }
+
+              Text {
+                text: msgRow.msgAuthCodeCopied
+                  ? strings.t("code.copiedWithValue").arg(msgRow.msgAuthCode)
+                  : strings.t("code.copyWithValue").arg(msgRow.msgAuthCode)
+                textFormat: Text.PlainText
+                color: panel.foreground
+                font.family: panel.fontFamily
+                font.pixelSize: Style.font.caption
+                font.bold: true
+              }
+            }
+
+            MouseArea {
+              id: msgCodeMouse
+
+              anchors.fill: parent
+              hoverEnabled: true
+              cursorShape: Qt.PointingHandCursor
+              onClicked: panel.copyAuthCode(msgRow.msgAuthCode, false)
+            }
+
+            PanelToolTip {
+              visible: msgCodeMouse.containsMouse
+              text: M.neutralize(strings.t("action.copyCode").arg(msgRow.msgAuthCode))
+              fontFamily: panel.fontFamily
             }
           }
         }

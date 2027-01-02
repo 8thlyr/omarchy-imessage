@@ -1535,6 +1535,147 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(by_handle["+16305550142"], "First Updated")
         self.assertEqual(by_handle["+18475550199"], "Second Person")
 
+    def test_extract_auth_code_and_copy_code_and_notification_actions(self) -> None:
+        import importlib.util
+        import time
+        spec = importlib.util.spec_from_file_location("imessage_bridge_mod", str(BRIDGE))
+        assert spec and spec.loader
+        bridge = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(bridge)
+
+        # 1. Extraction unit checks (positive + negative)
+        positives = [
+            ("Your Apple Account code is: 482910. Do not share it.", "482910"),
+            ("G-123456 is your Google verification code.", "123456"),
+            ("Your verification code is 849-201", "849201"),
+            ("Your security code is 849 201. Expires in 10 minutes.", "849201"),
+            ("482910 is your Instagram code.", "482910"),
+            ("Use 839201 to verify your GitHub account.", "839201"),
+            ("Your code is 839201\n\n@github.com #839201", "839201"),
+            ("Your verification code is A7B9K2.", "A7B9K2"),
+            ("482910", "482910"),
+        ]
+        for msg, expected in positives:
+            self.assertEqual(bridge.extract_auth_code(msg), expected, msg)
+
+        negatives = [
+            "Call me at (630) 555-0142",
+            "Meeting in 2026 at 14:30",
+            "Total is $1234.56 for order #1234567890",
+            "Check https://example.com/verify/482910",
+            "Use promo code 554433 for 20% off",
+            "My zip code is 60601",
+            "2026",
+            "Code: PLEASE",
+        ]
+        for msg in negatives:
+            self.assertEqual(bridge.extract_auth_code(msg), "", msg)
+
+        # Fake wl-copy & fake notification helper
+        clip_file = Path(self.tmp.name) / "clipboard.txt"
+        fake_wl_copy = Path(self.tmp.name) / "fake-wl-copy"
+        fake_wl_copy.write_text(
+            f"#!/usr/bin/env python3\n"
+            f"import sys\n"
+            f"with open({str(clip_file)!r}, 'wb') as f:\n"
+            f"    f.write(sys.stdin.buffer.read())\n",
+            encoding="utf-8",
+        )
+        os.chmod(fake_wl_copy, 0o755)
+        self.env["OMARCHY_IMESSAGE_WL_COPY_BIN"] = str(fake_wl_copy)
+
+        notif_log = Path(self.tmp.name) / "notif-2fa.jsonl"
+        fake_notify = Path(self.tmp.name) / "fake-notify-2fa"
+        fake_notify.write_text(
+            f"#!/usr/bin/env python3\n"
+            f"import json, sys\n"
+            f"with open({str(notif_log)!r}, 'a', encoding='utf-8') as f:\n"
+            f"    f.write(json.dumps(sys.argv[1:]) + '\\n')\n",
+            encoding="utf-8",
+        )
+        os.chmod(fake_notify, 0o755)
+        self.env["OMARCHY_IMESSAGE_NOTIFY_BIN"] = str(fake_notify)
+
+        # 2. Explicit copy-code + --notify
+        rc, out, _ = self.run_bridge("copy-code", "--code", "482910", "--notify")
+        self.assertEqual(rc, 0)
+        self.assertEqual(out, {"ok": True, "code": "482910", "copied": True})
+        self.assertEqual(clip_file.read_text(encoding="utf-8"), "482910")
+        notifs = [json.loads(l) for l in notif_log.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(len(notifs), 1)
+        self.assertIn("--transient", notifs[0])
+        self.assertIn("Copied 2FA code", notifs[0])
+
+        # Reject invalid explicit code
+        rc_bad, out_bad, _ = self.run_bridge("copy-code", "--code", "bad!code")
+        self.assertNotEqual(rc_bad, 0)
+        self.assertEqual(out_bad["error"], "args")
+
+        # 3. copy-text
+        rc_txt, out_txt, _ = self.run_bridge("copy-text", "hello-clip")
+        self.assertEqual(rc_txt, 0)
+        self.assertTrue(out_txt["copied"])
+        self.assertEqual(clip_file.read_text(encoding="utf-8"), "hello-clip")
+
+        # 4. Auto-lookup copy-code from server (fresh incoming vs stale/outgoing)
+        now_ms = int(time.time() * 1000)
+        self.mock.chats_data[0]["lastMessage"] = {
+            "guid": "m-otp-1",
+            "text": "Your Apple Account code is: 739104. Do not share it.",
+            "isFromMe": False,
+            "dateCreated": now_ms - 5000,
+        }
+        rc_auto, out_auto, _ = self.run_bridge("copy-code", "--max-age-min", "15")
+        self.assertEqual(rc_auto, 0)
+        self.assertTrue(out_auto["ok"])
+        self.assertEqual(out_auto["code"], "739104")
+        self.assertEqual(clip_file.read_text(encoding="utf-8"), "739104")
+
+        # 5. Notification for incoming 2FA message uses --action Copy + Open, and --auto-copy-2fa copies automatically
+        notif_log.unlink()
+        clip_file.unlink()
+        # Seed baseline first
+        rc_seed, _, _ = self.run_bridge("chats", "--limit", "10", "--notify")
+        self.assertEqual(rc_seed, 0)
+        self.assertFalse(notif_log.exists())
+
+        self.mock.chats_data[0]["lastMessage"] = {
+            "guid": "m-otp-2",
+            "text": "G-905122 is your Google verification code.",
+            "isFromMe": False,
+            "dateCreated": now_ms + 5000,
+        }
+        self.mock.messages_data = [
+            {
+                "guid": "m-otp-2",
+                "text": "G-905122 is your Google verification code.",
+                "isFromMe": False,
+                "dateCreated": now_ms + 5000,
+                "associatedMessageType": None,
+                "associatedMessageGuid": None,
+                "handle": {"address": "+16305550142"},
+                "attachments": [],
+            }
+        ]
+        rc_n, out_n, _ = self.run_bridge("chats", "--limit", "10", "--notify", "--auto-copy-2fa")
+        self.assertEqual(rc_n, 0)
+        self.assertEqual(out_n["notifiedCount"], 1)
+        self.assertEqual(clip_file.read_text(encoding="utf-8"), "905122")
+        notifs2 = [json.loads(l) for l in notif_log.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(len(notifs2), 1)
+        argv = notifs2[0]
+        self.assertNotIn("--exec", argv)
+        self.assertIn("--action", argv)
+        self.assertIn("Copy 905122", argv)
+        self.assertIn("Open", argv)
+        self.assertIn("copy-code", argv)
+        self.assertIn("905122", argv)
+
+        # 6. check --json reports wlCopy
+        rc_chk, out_chk, _ = self.run_bridge("check", "--json")
+        self.assertEqual(rc_chk, 0)
+        self.assertIn("wlCopy", out_chk["checks"])
+
 
 if __name__ == "__main__":
     unittest.main()
